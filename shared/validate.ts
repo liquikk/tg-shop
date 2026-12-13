@@ -2,7 +2,7 @@
 // поэтому правила не могут разойтись.
 import type { OrderInput, ShopSettings } from './types.ts';
 
-export type FieldErrors = Partial<Record<'name' | 'phone' | 'deliveryId' | 'address' | 'comment' | 'payment' | 'items', string>>;
+export type FieldErrors = Partial<Record<'name' | 'phone' | 'deliveryId' | 'address' | 'comment' | 'payment' | 'items' | 'promoCode', string>>;
 
 /** Цифры номера без кода страны. «+7 902…», «8 902…», «7902…» → «902…». */
 export function localDigits(raw: string): string {
@@ -69,6 +69,14 @@ export interface ValidOrder {
   address: string;
   comment: string;
   payment: string;
+  promoCode: string | null;
+}
+
+/** Промокод: латиница, кириллица, цифры, дефис; регистр не важен. */
+export function normalizePromo(raw: unknown): string | null {
+  const s = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  if (!s) return null;
+  return /^[A-ZА-ЯЁ0-9_-]{2,30}$/.test(s) ? s : '';
 }
 
 /** Проверка формы заказа. Наличие и цены товаров проверяет сервер отдельно. */
@@ -100,6 +108,9 @@ export function validateOrderInput(input: Partial<OrderInput>, settings: Pick<Sh
   const payment = str(input.payment);
   if (!settings.payments.includes(payment)) errors.payment = 'Выберите способ оплаты';
 
+  const promoCode = normalizePromo(input.promoCode);
+  if (promoCode === '') errors.promoCode = 'Такого промокода нет';
+
   const merged = new Map<number, number>();
   const rawItems = Array.isArray(input.items) ? input.items : [];
   for (const it of rawItems) {
@@ -128,6 +139,7 @@ export function validateOrderInput(input: Partial<OrderInput>, settings: Pick<Sh
       address: delivery?.needsAddress ? address : '',
       comment,
       payment,
+      promoCode: promoCode || null,
     },
   };
 }

@@ -21,6 +21,12 @@ export interface Config {
   initDataMaxAge: number;
   /** Часовой пояс магазина: «сегодня» в статистике считается по нему */
   timeZone: string;
+  /** Токен платёжного провайдера из BotFather (ЮKassa и др.) — включает оплату картой */
+  paymentToken: string;
+  /** Короткое имя мини-приложения из BotFather (/newapp) — для ссылок t.me/бот/приложение */
+  miniAppName: string;
+  /** Сколько прокси стоит перед сервером: адрес клиента берётся из X-Forwarded-For с учётом этого */
+  trustProxyHops: number;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -36,6 +42,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     webDist: path.join(ROOT, 'web', 'dist'),
     initDataMaxAge: 24 * 3600,
     timeZone: validTimeZone(env.SHOP_TZ) ?? 'Europe/Moscow',
+    paymentToken: (env.PAYMENT_PROVIDER_TOKEN || '').trim(),
+    miniAppName: /^[a-z0-9_]{3,30}$/i.test(env.MINI_APP_NAME || '') ? env.MINI_APP_NAME! : '',
+    trustProxyHops: Math.max(0, Math.min(5, Number(env.TRUST_PROXY ?? (env.RENDER ? 1 : 0)) || 0)),
   };
 }
 

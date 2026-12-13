@@ -44,6 +44,7 @@ interface TgWebApp {
   showConfirm(msg: string, cb: (ok: boolean) => void): void;
   showAlert(msg: string, cb?: () => void): void;
   openTelegramLink(url: string): void;
+  openInvoice?(url: string, cb: (status: 'paid' | 'cancelled' | 'failed' | 'pending') => void): void;
   openLink(url: string): void;
   requestContact?(cb: (ok: boolean, res?: { responseUnsafe?: { contact?: { phone_number?: string } } }) => void): void;
   MainButton: TgButton;
@@ -110,6 +111,35 @@ export const tg = {
     if (webApp && /^https:\/\/t\.me\//.test(url)) webApp.openTelegramLink(url);
     else if (webApp) webApp.openLink(url);
     else window.open(url, '_blank', 'noopener');
+  },
+
+  /** Оплата счёта внутри Telegram. Вне Telegram (демо) — null */
+  canPay: atLeast('6.1'),
+  openInvoice(url: string): Promise<'paid' | 'cancelled' | 'failed' | 'pending' | null> {
+    if (!atLeast('6.1') || !webApp!.openInvoice) return Promise.resolve(null);
+    return new Promise((resolve) => webApp!.openInvoice!(url, resolve));
+  },
+
+  /** Окно «Поделиться» Telegram; в браузере — системное или копирование ссылки */
+  async share(url: string, text: string): Promise<'shared' | 'copied' | null> {
+    if (webApp) {
+      webApp.openTelegramLink(`https://t.me/share/url?url=${encodeURIComponent(url)}&text=${encodeURIComponent(text)}`);
+      return 'shared';
+    }
+    if (navigator.share) {
+      try {
+        await navigator.share({ url, text });
+        return 'shared';
+      } catch {
+        return null;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      return 'copied';
+    } catch {
+      return null;
+    }
   },
 
   canRequestContact: atLeast('6.9'),

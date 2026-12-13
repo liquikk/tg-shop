@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
 import type { Category, DeliveryOption, ShopSettings } from '../../../shared/types.ts';
+import { ONLINE_PAYMENT } from '../../../shared/types.ts';
 import { api, ApiError } from '../api.ts';
 import { useStore } from '../store.tsx';
 import { tg } from '../tg.ts';
 import { Icon } from '../ui/Icon.tsx';
 import { Field, MainButton, Switch } from '../ui/kit.tsx';
 import { AdminNav } from './AdminNav.tsx';
+import { Admins } from './Admins.tsx';
 
 const ACCENTS = ['#c2603f', '#d4a23a', '#5b8c5a', '#2f7d8c', '#3f5d8a', '#7a5ac8', '#c84a7a', '#2b2b2f'];
 
@@ -13,8 +15,9 @@ type CatRow = Category & { key: string };
 let seq = 0;
 
 export function AdminSettings() {
-  const { shop, reloadShop, toast } = useStore();
-  const [s, setS] = useState<ShopSettings>(() => structuredClone(shop!.settings));
+  const { shop, reloadShop, toast, demo, config } = useStore();
+  // «Картой онлайн» добавляет сервер, когда подключена оплата, — в настройках его не храним
+  const [s, setS] = useState<ShopSettings>(() => ({ ...structuredClone(shop!.settings), payments: shop!.settings.payments.filter((p) => p !== ONLINE_PAYMENT) }));
   const [cats, setCats] = useState<CatRow[]>(() => shop!.categories.map((c) => ({ ...c, key: `c${++seq}` })));
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -72,6 +75,7 @@ export function AdminSettings() {
         <div><span className="muted">Кабинет продавца</span><h1>Магазин</h1></div>
       </header>
       <AdminNav active="/admin/settings" />
+      {demo ? <div className="alert demo-note">В демо-версии настройки только для просмотра: их видят все посетители.</div> : null}
 
       <section className="form-section">
         <h2>Витрина</h2>
@@ -160,6 +164,14 @@ export function AdminSettings() {
 
       <section className="form-section">
         <h2>Оплата</h2>
+        <div className={`note ${config.onlinePayment ? 'note-good' : ''}`}>
+          <Icon name="card" size={18} />
+          <span>
+            {config.onlinePayment
+              ? <>Оплата картой в Telegram подключена — покупатели видят способ «{ONLINE_PAYMENT}».</>
+              : <>Оплата картой не подключена. Получите платёжный токен у @BotFather (раздел Payments) и укажите его в PAYMENT_PROVIDER_TOKEN.</>}
+          </span>
+        </div>
         {err('payments') ? <div className="field-error">{err('payments')}</div> : null}
         {s.payments.map((p, i) => (
           <div key={i} className="cat-row">
@@ -180,7 +192,9 @@ export function AdminSettings() {
         <Field label="Часы работы"><input className="input" value={s.workHours} onChange={(e) => set('workHours', e.target.value)} maxLength={100} /></Field>
       </section>
 
-      <MainButton text={dirty ? 'Сохранить' : 'Сохранено'} onClick={save} loading={saving} disabled={!dirty} />
+      <Admins />
+
+      <MainButton text={demo ? 'Только просмотр' : dirty ? 'Сохранить' : 'Сохранено'} onClick={save} loading={saving} disabled={!dirty || demo} />
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import type { DeliveryOption, ShopSettings } from './types.ts';
+import type { DeliveryOption, PromoPublic, ShopSettings } from './types.ts';
 
 const NBSP = ' ';
 
@@ -29,4 +29,22 @@ export function plural(n: number, one: string, few: string, many: string): strin
 export function discountPercent(price: number, oldPrice: number | null): number | null {
   if (!oldPrice || oldPrice <= price) return null;
   return Math.round((1 - price / oldPrice) * 100);
+}
+
+/** Скидка по промокоду на товары (доставка не уменьшается). 0 — если сумма меньше минимальной. */
+export function promoDiscount(promo: PromoPublic | null | undefined, itemsTotal: number): number {
+  if (!promo || itemsTotal <= 0 || itemsTotal < promo.minTotal) return 0;
+  const raw = promo.kind === 'percent' ? Math.floor((itemsTotal * promo.value) / 100) : promo.value;
+  return Math.max(0, Math.min(itemsTotal, raw));
+}
+
+/** Итог заказа: товары − скидка + доставка. Бесплатная доставка считается от суммы после скидки. */
+export function orderTotals(itemsTotal: number, promo: PromoPublic | null | undefined, delivery: DeliveryOption | undefined, settings: Pick<ShopSettings, 'freeDeliveryFrom'>) {
+  const discount = promoDiscount(promo, itemsTotal);
+  const dPrice = deliveryPrice(delivery, itemsTotal - discount, settings);
+  return { itemsTotal, discount, delivery: dPrice, total: itemsTotal - discount + dPrice };
+}
+
+export function promoLabel(p: Pick<PromoPublic, 'kind' | 'value'>): string {
+  return p.kind === 'percent' ? `−${p.value}%` : `−${formatPrice(p.value)}`;
 }

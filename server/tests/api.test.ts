@@ -147,7 +147,10 @@ test('защита: ловушка для ботов, чужой сайт, ча�
     assert.equal((await s.call('POST', '/api/orders', { auth: tma(50), body: orderBody(item, { website: 'http://spam' }) })).status, 400);
     assert.equal((await s.call('POST', '/api/orders', { auth: tma(50), body: orderBody(item), headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
     const codes = [];
-    for (let i = 0; i < 6; i++) codes.push((await s.call('POST', '/api/orders', { auth: tma(51), body: orderBody(item) })).status);
+    for (let i = 0; i < 6; i++) {
+      codes.push((await s.call('POST', '/api/orders', { auth: tma(51), body: orderBody(item) })).status);
+      ctx.db.prepare("UPDATE orders SET status = 'confirmed'").run(); // лимит открытых заказов проверяется отдельно
+    }
     assert.deepEqual(codes, [201, 201, 201, 201, 201, 429]);
     const form = await s.call('POST', '/api/orders', { auth: tma(52), raw: new TextEncoder().encode('name=x'), type: 'text/plain' });
     assert.equal(form.status, 415);

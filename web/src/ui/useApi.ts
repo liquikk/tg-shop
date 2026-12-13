@@ -6,9 +6,10 @@ export function useApi<T>(path: string | null, deps: unknown[] = []) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(!!path);
-  const reload = useCallback(async () => {
+  /** silent — обновить без экрана загрузки */
+  const reload = useCallback(async (silent = false) => {
     if (!path) return;
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       setData(await api<T>(path));
       setError(null);

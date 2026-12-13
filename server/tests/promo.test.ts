@@ -1,0 +1,95 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createOrder, setOrderStatus } from '../src/orders.ts';
+import { listPromos, resolvePromo, savePromo } from '../src/promos.ts';
+import { customer, makeCtx, orderBody, seedShop, startServer, tma } from './helpers.ts';
+
+test('промокод: проверка при сохранении', () => {
+  const { db } = makeCtx();
+  assert.throws(() => savePromo(db, null, { code: 'a', kind: 'percent', value: 10 }), /Код/);
+  assert.throws(() => savePromo(db, null, { code: 'ok10', kind: 'percent', value: 95 }), /90%/);
+  assert.throws(() => savePromo(db, null, { code: 'ok10', kind: 'fixed', value: -5 }), /больше нуля/);
+  const p = savePromo(db, null, { code: ' весна10 ', kind: 'percent', value: 10 });
+  assert.equal(p.code, 'ВЕСНА10', 'код хранится заглавными');
+  assert.throws(() => savePromo(db, null, { code: 'Весна10', kind: 'fixed', value: 100 }), (e: any) => e.status === 409);
+  assert.equal(listPromos(db).length, 1);
+});
+
+test('промокод: скидка считается на сервере, доставка — от суммы со скидкой', () => {
+  const ctx = makeCtx();
+  const { sweater } = seedShop(ctx); // бесплатная доставка от 10 000
+  savePromo(ctx.db, null, { code: 'MINUS10', kind: 'percent', value: 10 });
+  const o = createOrder(ctx.db, orderBody([{ variantId: sweater.variants[0].id, qty: 2 }], { deliveryId: 'courier', address: 'Ленина 1', promoCode: 'minus10' }), customer(5));
+  assert.equal(o.itemsTotal, 10000);
+  assert.equal(o.discount, 1000);
+  assert.equal(o.promoCode, 'MINUS10');
+  assert.equal(o.deliveryPrice, 300, 'после скидки сумма меньше порога бесплатной доставки');
+  assert.equal(o.total, 9000 + 300);
+});
+
+test('промокод: фиксированная скидка не больше суммы товаров', () => {
+  const ctx = makeCtx();
+  const { socks } = seedShop(ctx);
+  savePromo(ctx.db, null, { code: 'GIFT', kind: 'fixed', value: 5000 });
+  const o = createOrder(ctx.db, orderBody([{ variantId: socks.variants[0].id, qty: 1 }], { promoCode: 'GIFT' }), customer(5));
+  assert.equal(o.discount, 900);
+  assert.equal(o.total, 0);
+});
+
+test('промокод: лимиты, срок, минимальная сумма, один раз на покупателя', () => {
+  const ctx = makeCtx();
+  const { socks } = seedShop(ctx);
+  const item = (qty = 1) => [{ variantId: socks.variants[0].id, qty }];
+  savePromo(ctx.db, null, { code: 'TWICE', kind: 'fixed', value: 100, maxUses: 2 });
+  savePromo(ctx.db, null, { code: 'OLD', kind: 'fixed', value: 100, expiresAt: '2020-01-01' });
+  savePromo(ctx.db, null, { code: 'BIG', kind: 'fixed', value: 100, minTotal: 2000 });
+  savePromo(ctx.db, null, { code: 'ONCE', kind: 'fixed', value: 100, oncePerUser: true });
+  savePromo(ctx.db, null, { code: 'OFF', kind: 'fixed', value: 100, active: false });
+
+  const a = createOrder(ctx.db, orderBody(item(), { promoCode: 'TWICE' }), customer(1));
+  createOrder(ctx.db, orderBody(item(), { promoCode: 'TWICE' }), customer(2));
+  assert.throws(() => createOrder(ctx.db, orderBody(item(), { promoCode: 'TWICE' }), customer(3)), /больше не действует/);
+  // Отмена заказа возвращает использование
+  setOrderStatus(ctx.db, a.id, 'cancelled');
+  createOrder(ctx.db, orderBody(item(), { promoCode: 'TWICE' }), customer(3));
+
+  assert.throws(() => createOrder(ctx.db, orderBody(item(), { promoCode: 'OLD' }), customer(1)), /Срок действия/);
+  assert.throws(() => createOrder(ctx.db, orderBody(item(), { promoCode: 'BIG' }), customer(1)), /от 2/);
+  createOrder(ctx.db, orderBody(item(3), { promoCode: 'BIG' }), customer(1));
+  createOrder(ctx.db, orderBody(item(), { promoCode: 'ONCE' }), customer(7));
+  assert.throws(() => createOrder(ctx.db, orderBody(item(), { promoCode: 'ONCE' }), customer(7)), /уже использовали/);
+  assert.throws(() => createOrder(ctx.db, orderBody(item(), { promoCode: 'OFF' }), customer(1)), /нет/);
+  assert.throws(() => createOrder(ctx.db, orderBody(item(), { promoCode: 'НЕТ ТАКОГО' }), customer(1)), /нет/);
+  assert.throws(() => resolvePromo(ctx.db, 'TWICE'), /больше не действует/);
+});
+
+test('промокод: проверка в корзине и управление в админке', async () => {
+  const ctx = makeCtx({ adminIds: [1] });
+  seedShop(ctx);
+  const s = await startServer(ctx);
+  try {
+    const created = await s.call('POST', '/api/admin/promos', { auth: tma(1), body: { code: 'HELLO', kind: 'percent', value: 15, minTotal: 1000 } });
+    assert.equal(created.status, 201);
+    assert.equal((await s.call('POST', '/api/admin/promos', { auth: tma(2), body: { code: 'HACK', kind: 'percent', value: 90 } })).status, 403);
+
+    const ok = await s.call('POST', '/api/promo/check', { auth: tma(2), body: { code: 'hello', itemsTotal: 5000 } });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(ok.json, { code: 'HELLO', kind: 'percent', value: 15, minTotal: 1000 });
+    const low = await s.call('POST', '/api/promo/check', { auth: tma(2), body: { code: 'hello', itemsTotal: 500 } });
+    assert.equal(low.status, 400);
+    assert.equal(low.json.field, 'promoCode');
+    assert.equal((await s.call('POST', '/api/promo/check', { body: { code: 'hello' } })).status, 401);
+
+    // Перебор кодов ограничен
+    const codes = [];
+    for (let i = 0; i < 20; i++) codes.push((await s.call('POST', '/api/promo/check', { auth: tma(3), body: { code: `TRY${i}` } })).status);
+    assert.equal(codes.at(-1), 429);
+
+    const upd = await s.call('PUT', `/api/admin/promos/${created.json.id}`, { auth: tma(1), body: { ...created.json, active: false } });
+    assert.equal(upd.json.active, false);
+    assert.equal((await s.call('DELETE', `/api/admin/promos/${created.json.id}`, { auth: tma(1) })).status, 204);
+    assert.equal((await s.call('GET', '/api/admin/promos', { auth: tma(1) })).json.length, 0);
+  } finally {
+    await s.close();
+  }
+});

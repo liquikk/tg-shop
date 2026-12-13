@@ -5,12 +5,17 @@ import type { DB } from './db.ts';
 import { listAdminIds } from './auth.ts';
 import { customerMarkup, customerStatusText, enqueue, sellerOrderMarkup, sellerOrderText } from './notify.ts';
 import { getSettings } from './shop.ts';
+import { formatPrice } from '../../shared/money.ts';
 
 export interface Ctx {
   db: DB;
   cfg: Config;
   /** Отправка файла в чат (есть, только когда подключён бот) */
   sendDocument?: (chatId: number, name: string, data: Uint8Array, caption?: string) => Promise<void>;
+  /** Счёт на оплату заказа (есть, когда подключены бот и PAYMENT_PROVIDER_TOKEN) */
+  createInvoiceLink?: (order: Order) => Promise<string>;
+  /** Имя бота — для ссылок «поделиться товаром» */
+  botUsername?: string;
 }
 
 export function webAppUrl(cfg: Config): string | null {
@@ -43,4 +48,12 @@ export function onStatusChanged({ db, cfg }: Ctx, order: Order, prev: OrderStatu
       enqueue(db, adminId, `✖️ Клиент отменил заказ №${order.id}`, sellerOrderMarkup(order, url));
     }
   }
+}
+
+export function onOrderPaid({ db, cfg }: Ctx, order: Order): void {
+  if (!cfg.botToken) return;
+  const url = webAppUrl(cfg);
+  const text = `💳 Заказ №${order.id} оплачен онлайн — ${formatPrice(order.total)}`;
+  for (const adminId of listAdminIds(db, cfg)) enqueue(db, adminId, text, sellerOrderMarkup(order, url));
+  if (order.userId) enqueue(db, order.userId, `✅ Оплата получена! Заказ №${order.id} — ${formatPrice(order.total)}. Спасибо!`, customerMarkup(order, url));
 }

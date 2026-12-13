@@ -1,49 +1,45 @@
 // HTTP API мини-приложения.
-import type { Me, OrderStatus } from '../../shared/types.ts';
-import { ORDER_STATUSES, STATUS_LABELS } from '../../shared/types.ts';
-import { authenticate } from './auth.ts';
+import type { Me, Order, OrderStatus } from '../../shared/types.ts';
+import { ONLINE_PAYMENT, ORDER_STATUSES, STATUS_LABELS } from '../../shared/types.ts';
+import { assertDemoAllowed, canSeeOrder, orderScope } from './access.ts';
+import { authenticate, listAdmins, revokeAdmin } from './auth.ts';
+import { broadcastInfo, sendBroadcast } from './broadcast.ts';
 import { AppError } from './db.ts';
 import { onOrderCreated, onStatusChanged, type Ctx } from './events.ts';
 import { Router, type Req } from './http.ts';
 import { addImage, deleteImage, getImage, MAX_IMAGE_BYTES, reorderImages } from './images.ts';
-import { createOrder, getOrder, getStats, listOrders, setOrderStatus } from './orders.ts';
+import { availablePayments, createOrder, getOrder, getStats, listOrders, setOrderStatus, setSellerNote } from './orders.ts';
+import { deletePromo, listPromos, resolvePromo, savePromo, toPublic } from './promos.ts';
+import { RateLimiter } from './ratelimit.ts';
 import { deleteProduct, getProduct, getShopData, listCategories, listProducts, reorderProducts, saveCategories, saveProduct, saveSettings } from './shop.ts';
 
-/** Простое ограничение частоты: не больше limit событий за windowMs на ключ. */
-export class RateLimiter {
-  private hits = new Map<string, number[]>();
-  private limit: number;
-  private windowMs: number;
-  constructor(limit: number, windowMs: number) {
-    this.limit = limit;
-    this.windowMs = windowMs;
-  }
-  take(key: string, now = Date.now()): boolean {
-    const list = (this.hits.get(key) || []).filter((t) => now - t < this.windowMs);
-    if (list.length >= this.limit) {
-      this.hits.set(key, list);
-      return false;
-    }
-    list.push(now);
-    this.hits.set(key, list);
-    if (this.hits.size > 10_000) this.hits.clear();
-    return true;
-  }
-}
+export { RateLimiter };
 
 function id(v: string | undefined): number {
   const n = Number(v);
-  if (!Number.isInteger(n) || n <= 0) throw new AppError(404, 'Не найдено');
+  if (!Number.isInteger(n) || n <= 0 || n > 2 ** 31) throw new AppError(404, 'Не найдено');
   return n;
+}
+
+/** Заказ глазами покупателя: без внутренней заметки продавца. */
+export function forCustomer(o: Order): Order {
+  const { sellerNote: _note, ...rest } = o;
+  return rest;
 }
 
 export function buildApi(ctx: Ctx): Router {
   const { db, cfg } = ctx;
   const r = new Router();
+  const minutes = (n: number) => n * 60_000;
   // Не больше 5 заказов за 10 минут от одного человека. С одного адреса лимит выше:
   // у мобильных операторов много абонентов выходят в интернет через один IP
-  const userLimiter = new RateLimiter(5, 10 * 60_000);
-  const ipLimiter = new RateLimiter(30, 10 * 60_000);
+  const userLimiter = new RateLimiter(5, minutes(10));
+  const ipLimiter = new RateLimiter(30, minutes(10));
+  // Подбор промокодов перебором
+  const promoLimiter = new RateLimiter(20, minutes(10));
+  // В демо кабинет продавца открыт всем — ограничиваем частоту изменений
+  const demoWriteLimiter = new RateLimiter(60, minutes(10));
+  const onlinePayment = () => !!ctx.createInvoiceLink;
 
   const user = (req: Req): Me => {
     const me = authenticate(db, cfg, req.raw.headers.authorization);
@@ -53,16 +49,35 @@ export function buildApi(ctx: Ctx): Router {
   const admin = (req: Req): Me => {
     const me = user(req);
     if (!me.isAdmin) throw new AppError(403, 'Доступно только продавцу');
+    if (cfg.demo && req.method !== 'GET' && !demoWriteLimiter.take(`${me.id}:${req.ip}`)) {
+      throw new AppError(429, 'Слишком много изменений подряд. Подождите несколько минут');
+    }
     return me;
+  };
+  const adminOrder = (req: Req, me: Me): Order => {
+    const order = getOrder(db, id(req.params.id));
+    if (!order || !canSeeOrder(cfg, me, order)) throw new AppError(404, 'Заказ не найден');
+    return order;
   };
 
   // ---------- Публичное ----------
 
   r.get('/api/health', () => ({ json: { ok: true } }));
 
-  r.get('/api/config', () => ({ json: { demo: cfg.demo, botConnected: !!cfg.botToken } }));
+  r.get('/api/config', () => ({
+    json: {
+      demo: cfg.demo,
+      botConnected: !!cfg.botToken,
+      onlinePayment: onlinePayment(),
+      botUsername: ctx.botUsername ?? null,
+      miniAppName: cfg.miniAppName || null,
+    },
+  }));
 
-  r.get('/api/shop', () => ({ json: getShopData(db) }));
+  r.get('/api/shop', () => {
+    const data = getShopData(db);
+    return { json: { ...data, settings: { ...data.settings, payments: availablePayments(data.settings, onlinePayment()) } } };
+  });
 
   r.get('/api/images/:id', (req) => {
     const img = getImage(db, id(req.params.id));
@@ -82,30 +97,61 @@ export function buildApi(ctx: Ctx): Router {
 
   r.get('/api/me', (req) => ({ json: user(req) }));
 
+  r.post('/api/promo/check', async (req) => {
+    const me = user(req);
+    if (!promoLimiter.take(String(me.id)) || !promoLimiter.take(`ip:${req.ip}`)) {
+      throw new AppError(429, 'Слишком много попыток. Попробуйте позже', 'promoCode');
+    }
+    const body = await req.json<{ code?: unknown; itemsTotal?: unknown }>();
+    const itemsTotal = Number(body.itemsTotal);
+    const promo = resolvePromo(db, String(body.code ?? ''), {
+      userId: me.id,
+      itemsTotal: Number.isFinite(itemsTotal) && itemsTotal >= 0 ? itemsTotal : undefined,
+    });
+    return { json: toPublic(promo) };
+  });
+
   r.post('/api/orders', async (req) => {
     const me = user(req);
     if (!userLimiter.take(String(me.id)) || !ipLimiter.take(req.ip)) {
       throw new AppError(429, 'Слишком много заказов подряд. Попробуйте через несколько минут');
     }
-    const order = createOrder(db, await req.json(), me);
+    const order = createOrder(db, await req.json(), me, { onlinePayment: onlinePayment() });
     onOrderCreated(ctx, order);
-    return { status: 201, json: order };
+    return { status: 201, json: forCustomer(order) };
   });
 
-  r.get('/api/orders/my', (req) => ({ json: listOrders(db, { userId: user(req).id, limit: 50 }) }));
+  r.get('/api/orders/my', (req) => ({ json: listOrders(db, { userId: user(req).id, limit: 50 }).map(forCustomer) }));
 
-  r.get('/api/orders/my/:id', (req) => {
+  const myOrder = (req: Req): { me: Me; order: Order } => {
     const me = user(req);
     const order = getOrder(db, id(req.params.id));
     if (!order || order.userId !== me.id) throw new AppError(404, 'Заказ не найден');
-    return { json: order };
-  });
+    return { me, order };
+  };
+
+  r.get('/api/orders/my/:id', (req) => ({ json: forCustomer(myOrder(req).order) }));
 
   r.post('/api/orders/my/:id/cancel', (req) => {
     const me = user(req);
     const { order, prev } = setOrderStatus(db, id(req.params.id), 'cancelled', { byCustomer: me.id });
     onStatusChanged(ctx, order, prev, 'customer');
-    return { json: order };
+    return { json: forCustomer(order) };
+  });
+
+  // Счёт для оплаты картой внутри Telegram (WebApp.openInvoice)
+  r.post('/api/orders/my/:id/invoice', async (req) => {
+    const { order } = myOrder(req);
+    if (!ctx.createInvoiceLink) throw new AppError(400, 'Онлайн-оплата не подключена');
+    if (order.payment !== ONLINE_PAYMENT) throw new AppError(400, 'Этот заказ оплачивается при получении');
+    if (order.paidAt) throw new AppError(409, 'Заказ уже оплачен');
+    if (order.status === 'cancelled') throw new AppError(409, 'Заказ отменён');
+    try {
+      return { json: { url: await ctx.createInvoiceLink(order) } };
+    } catch (e) {
+      console.error('Счёт не создан:', (e as Error).message);
+      throw new AppError(502, 'Не получилось создать счёт. Попробуйте позже или напишите продавцу');
+    }
   });
 
   // ---------- Продавец ----------
@@ -116,24 +162,24 @@ export function buildApi(ctx: Ctx): Router {
   });
 
   r.get('/api/admin/orders', (req) => {
-    admin(req);
-    return { json: listOrders(db, { status: req.query.get('status') || undefined, limit: 200 }) };
+    const me = admin(req);
+    return { json: listOrders(db, { status: req.query.get('status') || undefined, limit: 200, visibleTo: orderScope(cfg, me) }) };
   });
 
-  r.get('/api/admin/orders/:id', (req) => {
-    admin(req);
-    const order = getOrder(db, id(req.params.id));
-    if (!order) throw new AppError(404, 'Заказ не найден');
-    return { json: order };
-  });
+  r.get('/api/admin/orders/:id', (req) => ({ json: adminOrder(req, admin(req)) }));
 
   r.patch('/api/admin/orders/:id', async (req) => {
-    admin(req);
+    const order = adminOrder(req, admin(req));
     const { status } = await req.json<{ status: OrderStatus }>();
     if (!ORDER_STATUSES.includes(status)) throw new AppError(400, 'Неизвестный статус');
-    const res = setOrderStatus(db, id(req.params.id), status);
+    const res = setOrderStatus(db, order.id, status);
     onStatusChanged(ctx, res.order, res.prev, 'seller');
     return { json: res.order };
+  });
+
+  r.put('/api/admin/orders/:id/note', async (req) => {
+    const order = adminOrder(req, admin(req));
+    return { json: setSellerNote(db, order.id, (await req.json()).note) };
   });
 
   r.get('/api/admin/products', (req) => {
@@ -143,6 +189,7 @@ export function buildApi(ctx: Ctx): Router {
 
   r.post('/api/admin/products', async (req) => {
     admin(req);
+    assertDemoAllowed(db, cfg, 'product');
     return { status: 201, json: saveProduct(db, null, await req.json()) };
   });
 
@@ -170,7 +217,9 @@ export function buildApi(ctx: Ctx): Router {
 
   r.post('/api/admin/products/:id/images', async (req) => {
     admin(req);
+    assertDemoAllowed(db, cfg, 'image');
     const data = await req.bytes(MAX_IMAGE_BYTES);
+    assertDemoAllowed(db, cfg, 'image', { bytes: data.length });
     const imageId = addImage(db, id(req.params.id), data);
     return { status: 201, json: { id: imageId } };
   });
@@ -188,11 +237,13 @@ export function buildApi(ctx: Ctx): Router {
 
   r.put('/api/admin/settings', async (req) => {
     admin(req);
+    assertDemoAllowed(db, cfg, 'settings');
     return { json: saveSettings(db, await req.json()) };
   });
 
   r.put('/api/admin/categories', async (req) => {
     admin(req);
+    assertDemoAllowed(db, cfg, 'settings');
     return { json: saveCategories(db, (await req.json()).categories) };
   });
 
@@ -201,8 +252,59 @@ export function buildApi(ctx: Ctx): Router {
     return { json: listCategories(db) };
   });
 
+  // ----- Промокоды -----
+
+  r.get('/api/admin/promos', (req) => {
+    admin(req);
+    return { json: listPromos(db) };
+  });
+
+  r.post('/api/admin/promos', async (req) => {
+    admin(req);
+    assertDemoAllowed(db, cfg, 'promo');
+    return { status: 201, json: savePromo(db, null, await req.json()) };
+  });
+
+  r.put('/api/admin/promos/:id', async (req) => {
+    admin(req);
+    return { json: savePromo(db, id(req.params.id), await req.json()) };
+  });
+
+  r.delete('/api/admin/promos/:id', (req) => {
+    admin(req);
+    deletePromo(db, id(req.params.id));
+  });
+
+  // ----- Рассылка -----
+
+  r.get('/api/admin/broadcast', (req) => ({ json: broadcastInfo(db, cfg, admin(req)) }));
+
+  r.post('/api/admin/broadcast', async (req) => {
+    const me = admin(req);
+    return { json: sendBroadcast(ctx, me, await req.json()) };
+  });
+
+  // ----- Продавцы -----
+
+  r.get('/api/admin/admins', (req) => {
+    admin(req);
+    // В демо список не показываем: там были бы реальные посетители
+    return { json: cfg.demo ? [] : listAdmins(db, cfg) };
+  });
+
+  r.delete('/api/admin/admins/:id', (req) => {
+    const me = admin(req);
+    assertDemoAllowed(db, cfg, 'admins');
+    const target = id(req.params.id);
+    if (target === me.id) throw new AppError(400, 'Нельзя убрать самого себя');
+    revokeAdmin(db, cfg, target);
+  });
+
+  // ----- Выгрузка -----
+
   r.get('/api/admin/orders.csv', (req) => {
     admin(req);
+    assertDemoAllowed(db, cfg, 'export');
     return {
       body: ordersCsv(db),
       type: 'text/csv; charset=utf-8',
@@ -213,6 +315,7 @@ export function buildApi(ctx: Ctx): Router {
   // В Telegram скачать файл из мини-приложения нельзя, поэтому бот присылает его в чат
   r.post('/api/admin/export', async (req) => {
     const me = admin(req);
+    assertDemoAllowed(db, cfg, 'export');
     if (!ctx.sendDocument || me.demo) throw new AppError(400, 'Бот не подключён — скачайте файл в браузере');
     const date = new Date().toISOString().slice(0, 10);
     await ctx.sendDocument(me.id, `orders-${date}.csv`, new TextEncoder().encode(ordersCsv(db)), 'Заказы для Excel');
@@ -230,8 +333,8 @@ export function ordersCsv(db: Ctx['db']): string {
     if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
     return `"${s.replace(/"/g, '""')}"`;
   };
-  const head = ['№', 'Дата', 'Статус', 'Клиент', 'Телефон', 'Получение', 'Адрес', 'Оплата', 'Товары', 'Сумма'];
-  const lines = rows.map((o) => [o.id, o.createdAt, STATUS_LABELS[o.status], o.customerName, o.phone, o.deliveryTitle, o.address, o.payment,
-    o.items.map((i) => `${i.title} ${[i.size, i.color].filter(Boolean).join('/')} x${i.qty}`).join('; '), o.total].map(cell).join(';'));
+  const head = ['№', 'Дата', 'Статус', 'Клиент', 'Телефон', 'Получение', 'Адрес', 'Оплата', 'Оплачен', 'Товары', 'Промокод', 'Скидка', 'Сумма', 'Заметка'];
+  const lines = rows.map((o) => [o.id, o.createdAt, STATUS_LABELS[o.status], o.customerName, o.phone, o.deliveryTitle, o.address, o.payment, o.paidAt ? 'да' : '',
+    o.items.map((i) => `${i.title} ${[i.size, i.color].filter(Boolean).join('/')} x${i.qty}`).join('; '), o.promoCode ?? '', o.discount || '', o.total, o.sellerNote ?? ''].map(cell).join(';'));
   return '\ufeff' + [head.map(cell).join(';'), ...lines].join('\r\n');
 }

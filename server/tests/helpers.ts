@@ -1,5 +1,6 @@
 import type { AddressInfo } from 'node:net';
 import { buildApi } from '../src/api.ts';
+import { signInitData } from '../src/auth.ts';
 import { loadConfig, type Config } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
 import type { Ctx } from '../src/events.ts';
@@ -29,7 +30,7 @@ export function seedShop(ctx: Ctx) {
 }
 
 export async function startServer(ctx: Ctx) {
-  const server = createServer({ router: buildApi(ctx), staticDir: null, trustProxy: false });
+  const server = createServer({ router: buildApi(ctx), staticDir: null, trustProxyHops: 0 });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const call = async (method: string, path: string, opts: { auth?: string; body?: unknown; raw?: Uint8Array; type?: string; headers?: Record<string, string> } = {}) => {
@@ -50,3 +51,9 @@ export async function startServer(ctx: Ctx) {
 export const orderBody = (items: { variantId: number; qty: number }[], extra: Record<string, unknown> = {}) => ({
   items, name: 'Анна', phone: '+7 902 123-45-67', deliveryId: 'pickup', address: '', comment: '', payment: 'Перевод по номеру телефона', ...extra,
 });
+
+/** Заголовок авторизации как у настоящего мини-приложения */
+export const tma = (id: number, extra: Record<string, string> = {}) =>
+  'tma ' + signInitData({ auth_date: String(Math.floor(Date.now() / 1000)), user: JSON.stringify({ id, first_name: 'Анна', username: `u${id}` }), ...extra }, BOT_TOKEN);
+
+export const customer = (id: number) => ({ id, firstName: 'Анна', lastName: '', username: null, isAdmin: false, demo: false });

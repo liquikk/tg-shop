@@ -6,6 +6,7 @@ const ITEMS = [
   { to: '/admin', label: 'Сводка', icon: 'chart' },
   { to: '/admin/orders', label: 'Заказы', icon: 'box' },
   { to: '/admin/products', label: 'Товары', icon: 'grid' },
+  { to: '/admin/marketing', label: 'Акции', icon: 'tag' },
   { to: '/admin/settings', label: 'Магазин', icon: 'settings' },
 ];
 

@@ -1,9 +1,9 @@
 // Проверка пользователя мини-приложения по подписи Telegram.
 // https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app
 import crypto from 'node:crypto';
-import type { Me } from '../../shared/types.ts';
+import type { AdminUser, Me } from '../../shared/types.ts';
 import type { Config } from './config.ts';
-import { nowIso, type DB } from './db.ts';
+import { AppError, nowIso, type DB } from './db.ts';
 
 export interface TgUser {
   id: number;
@@ -57,9 +57,7 @@ export function upsertUser(db: DB, u: TgUser): void {
 
 export function isAdmin(db: DB, cfg: Config, tgId: number): boolean {
   if (cfg.adminIds.includes(tgId)) return true;
-  // В демо-магазине кабинет продавца открыт всем, чтобы его можно было посмотреть.
-  // Данные сбрасываются по расписанию
-  if (cfg.demo) return tgId !== DEMO_CUSTOMER.id;
+  if (tgId === DEMO_SELLER.id) return cfg.demo;
   const row = db.prepare('SELECT is_admin FROM users WHERE tg_id = ?').get(tgId) as { is_admin: number } | undefined;
   return !!row?.is_admin;
 }
@@ -98,7 +96,31 @@ export function authenticate(db: DB, cfg: Config, header: string | undefined): M
     firstName: user.first_name || '',
     lastName: user.last_name || '',
     username: user.username || null,
-    isAdmin: isAdmin(db, cfg, user.id),
+    // В демо-магазине кабинет продавца открыт всем, чтобы его можно было посмотреть, но в «песочнице»:
+    // чужие заказы, настройки и рассылки скрыты (см. access.ts), а данные сбрасываются по расписанию
+    isAdmin: isAdmin(db, cfg, user.id) || (cfg.demo && user.id !== DEMO_CUSTOMER.id),
     demo,
   };
+}
+
+export function listAdmins(db: DB, cfg: Config): AdminUser[] {
+  const rows = db.prepare('SELECT tg_id, first_name, last_name, username, is_admin FROM users').all() as
+    { tg_id: number; first_name: string; last_name: string; username: string | null; is_admin: number }[];
+  const byId = new Map(rows.map((r) => [r.tg_id, r]));
+  const out: AdminUser[] = [];
+  for (const id of cfg.adminIds) {
+    const u = byId.get(id);
+    out.push({ id, name: u ? [u.first_name, u.last_name].filter(Boolean).join(' ') : `ID ${id}`, username: u?.username ?? null, source: 'env' });
+  }
+  for (const u of rows) {
+    if (u.is_admin && !cfg.adminIds.includes(u.tg_id)) {
+      out.push({ id: u.tg_id, name: [u.first_name, u.last_name].filter(Boolean).join(' ') || `ID ${u.tg_id}`, username: u.username, source: 'bot' });
+    }
+  }
+  return out;
+}
+
+export function revokeAdmin(db: DB, cfg: Config, id: number): void {
+  if (cfg.adminIds.includes(id)) throw new AppError(400, 'Этот продавец задан в настройках сервера (ADMIN_IDS) — уберите его там');
+  if (!db.prepare('UPDATE users SET is_admin = 0 WHERE tg_id = ? AND is_admin = 1').run(id).changes) throw new AppError(404, 'Продавец не найден');
 }

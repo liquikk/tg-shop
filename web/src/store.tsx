@@ -24,9 +24,20 @@ interface Toast {
   tone?: 'default' | 'error';
 }
 
+export interface AppConfig {
+  demo: boolean;
+  botConnected: boolean;
+  onlinePayment: boolean;
+  botUsername: string | null;
+  miniAppName: string | null;
+}
+
 interface Store {
   demo: boolean;
   botConnected: boolean;
+  config: AppConfig;
+  favorites: number[];
+  toggleFavorite: (productId: number) => boolean;
   shop: ShopData | null;
   shopError: string | null;
   reloadShop: () => Promise<void>;
@@ -56,6 +67,18 @@ export function useStore(): Store {
 }
 
 const CART_KEY = 'cart:v1';
+const FAV_KEY = 'favorites:v1';
+
+function loadFavorites(): number[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(FAV_KEY) || '[]');
+    return Array.isArray(v) ? v.filter((x) => Number.isInteger(x)).slice(0, 500) : [];
+  } catch {
+    return [];
+  }
+}
+
+const NO_CONFIG: AppConfig = { demo: false, botConnected: false, onlinePayment: false, botUsername: null, miniAppName: null };
 
 function loadCart(): CartItem[] {
   try {
@@ -68,7 +91,8 @@ function loadCart(): CartItem[] {
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   const [demo, setDemoState] = useState(false);
-  const [botConnected, setBotConnected] = useState(false);
+  const [config, setConfig] = useState<AppConfig>(NO_CONFIG);
+  const [favorites, setFavorites] = useState<number[]>(loadFavorites);
   const [shop, setShop] = useState<ShopData | null>(null);
   const [shopError, setShopError] = useState<string | null>(null);
   const [me, setMe] = useState<Me | null>(null);
@@ -98,10 +122,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     (async () => {
-      const cfg = await api<{ demo: boolean; botConnected: boolean }>('/api/config').catch(() => ({ demo: false, botConnected: false }));
+      const cfg = await api<AppConfig>('/api/config').catch(() => NO_CONFIG);
       setDemo(cfg.demo && !inTelegram);
       setDemoState(cfg.demo);
-      setBotConnected(cfg.botConnected);
+      setConfig(cfg);
       await Promise.all([reloadShop(), inTelegram || cfg.demo ? loadMe() : Promise.resolve(setMeReady(true))]);
     })();
   }, [reloadShop, loadMe]);
@@ -109,6 +133,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     localStorage.setItem(CART_KEY, JSON.stringify(cart));
   }, [cart]);
+  useEffect(() => {
+    localStorage.setItem(FAV_KEY, JSON.stringify(favorites));
+  }, [favorites]);
+
+  /** Добавляет в избранное или убирает; возвращает новое состояние */
+  const toggleFavorite = useCallback((productId: number) => {
+    const has = favorites.includes(productId);
+    setFavorites((f) => (has ? f.filter((x) => x !== productId) : [productId, ...f]));
+    return !has;
+  }, [favorites]);
 
   const switchRole = useCallback((r: 'customer' | 'seller') => {
     setDemoRole(r);
@@ -152,7 +186,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const cartTotal = lines.reduce((s, l) => s + (l.product ? l.product.price * l.qty : 0), 0);
 
   const value: Store = {
-    demo, botConnected, shop, shopError, reloadShop, me, meReady, role, switchRole, cart, lines, cartCount, cartTotal,
+    demo, botConnected: config.botConnected, config, favorites, toggleFavorite, shop, shopError, reloadShop, me, meReady, role, switchRole, cart, lines, cartCount, cartTotal,
     addToCart, setQty, removeFromCart, clearCart, toast, toasts,
   };
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

@@ -57,13 +57,20 @@ export class Router {
 
 function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    const tooBig = () => new AppError(413, 'Слишком большой запрос');
+    // Размер известен заранее — отказываем сразу, не читая тело
+    if (Number(req.headers['content-length']) > limit) return reject(tooBig());
     const chunks: Buffer[] = [];
     let size = 0;
+    let over = false;
     req.on('data', (c: Buffer) => {
+      if (over) return;
       size += c.length;
       if (size > limit) {
-        reject(new AppError(413, 'Слишком большой запрос'));
-        req.destroy();
+        // Остаток тела не храним; соединение закроется после ответа (Connection: close)
+        over = true;
+        chunks.length = 0;
+        reject(tooBig());
         return;
       }
       chunks.push(c);
@@ -100,15 +107,24 @@ const MIME: Record<string, string> = {
 export interface ServerOptions {
   router: Router;
   staticDir: string | null;
-  trustProxy: boolean;
+  /** Сколько своих прокси стоит перед сервером (0 — обращения идут напрямую) */
+  trustProxyHops: number;
   /** Перехват запросов до роутера (webhook бота) */
   raw?: (req: http.IncomingMessage, res: http.ServerResponse, pathname: string) => boolean;
 }
 
 export function createServer(opts: ServerOptions): http.Server {
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url || '/', 'http://localhost');
-    const pathname = url.pathname;
+    let url: URL;
+    let pathname: string;
+    try {
+      url = new URL(req.url || '/', 'http://localhost');
+      pathname = url.pathname;
+      decodeURIComponent(pathname); // «%E0» и подобное — сразу 400, а не ошибка где-то дальше
+    } catch {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Bad request');
+    }
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
     if (req.headers['x-forwarded-proto'] === 'https') res.setHeader('Strict-Transport-Security', 'max-age=31536000');
 
@@ -131,8 +147,7 @@ export function createServer(opts: ServerOptions): http.Server {
           path: pathname,
           query: url.searchParams,
           params: m.params,
-          // Берётся последний адрес, добавленный нашим прокси, — подделать его клиент не может
-          ip: (opts.trustProxy && fwd.length ? fwd[fwd.length - 1] : req.socket.remoteAddress) || '',
+          ip: clientIp(fwd, opts.trustProxyHops, req.socket.remoteAddress),
           async json() {
             const ct = String(req.headers['content-type'] || '');
             if (!ct.startsWith('application/json')) throw new AppError(415, 'Ожидается JSON');
@@ -168,13 +183,24 @@ export function createServer(opts: ServerOptions): http.Server {
   return server;
 }
 
+/**
+ * Адрес клиента. Каждый прокси дописывает в X-Forwarded-For адрес, от которого получил запрос,
+ * поэтому доверять можно только последним hops записям — начало списка клиент может подделать.
+ */
+export function clientIp(fwd: string[], hops: number, socketIp: string | undefined): string {
+  if (hops > 0 && fwd.length) return fwd[Math.max(0, fwd.length - hops)];
+  return socketIp || '';
+}
+
 function send(res: http.ServerResponse, status: number, body: unknown) {
   if (res.headersSent) return res.end();
   if (status === 204 || body === null) {
     res.writeHead(status === 200 ? 204 : status);
     return res.end();
   }
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  const headers: Record<string, string> = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' };
+  if (status === 413) headers.Connection = 'close';
+  res.writeHead(status, headers);
   res.end(JSON.stringify(body));
 }
 

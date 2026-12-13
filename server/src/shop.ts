@@ -1,5 +1,6 @@
 // Настройки магазина, категории и товары.
 import type { Category, DeliveryOption, Product, ProductInput, ShopData, ShopSettings, Variant } from '../../shared/types.ts';
+import { ONLINE_PAYMENT } from '../../shared/types.ts';
 import { AppError, tx, type DB } from './db.ts';
 
 export const DEFAULT_SETTINGS: ShopSettings = {
@@ -86,7 +87,8 @@ function parseDeliveries(v: unknown): DeliveryOption[] {
 
 function parsePayments(v: unknown): string[] {
   if (!Array.isArray(v)) throw new AppError(400, 'Неверный список', 'payments');
-  const list = [...new Set(v.map((s) => text(s, 60, 'payments')).filter(Boolean))];
+  // «Картой онлайн» сервер добавляет сам, когда подключена оплата, — вручную его не сохраняем
+  const list = [...new Set(v.map((s) => text(s, 60, 'payments')).filter((p) => p && p !== ONLINE_PAYMENT))];
   if (!list.length) throw new AppError(400, 'Нужен хотя бы один способ оплаты', 'payments');
   if (list.length > 6) throw new AppError(400, 'Не больше 6 способов оплаты', 'payments');
   return list;

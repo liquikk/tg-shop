@@ -4,6 +4,7 @@ import { DEMO_CUSTOMER } from './auth.ts';
 import { tx, type DB } from './db.ts';
 import { artSvg, type ArtKind } from './art.ts';
 import { saveCategories, saveProduct, saveSettings } from './shop.ts';
+import { savePromo } from './promos.ts';
 
 const COLORS: Record<string, string> = {
   'Молочный': '#ece3d3', 'Шалфей': '#9cae8f', 'Горчичный': '#d4a23a', 'Терракота': '#c2603f', 'Графит': '#55555c',
@@ -146,15 +147,27 @@ export function seedDemo(db: DB, now = new Date()): void {
         delivery[0] === 'pickup' ? '' : pick(['ул. Ленина, 12, кв. 5', 'мкр. Солнечный, 34-18', 'ул. Карла Маркса, 7', 'Москва, ул. Тверская, 20, кв. 101', 'Новосибирск, Красный пр-т, 55']),
         rand() < 0.3 ? pick(['Подарок, упакуйте, пожалуйста 🎁', 'Позвоните за час до доставки', 'Можно после 18:00?']) : '',
         pick(['Перевод по номеру телефона', 'Наличными при получении']), itemsTotal, itemsTotal + dPrice, status, iso, iso);
+      // История: путь заказа до текущего статуса, с правдоподобными промежутками
+      const path: OrderStatus[] = status === 'cancelled' ? ['new', 'cancelled']
+        : ['new', 'confirmed', 'shipped', 'done'].slice(0, ['new', 'confirmed', 'shipped', 'done'].indexOf(status) + 1) as OrderStatus[];
+      let at = created.getTime();
+      path.forEach((kind, i) => {
+        if (i > 0) at = Math.min(now.getTime() - 60_000, at + (i === 1 ? 20 + Math.floor(rand() * 90) : 600 + Math.floor(rand() * 1800)) * 60_000);
+        db.prepare('INSERT INTO order_events (order_id, kind, actor, created_at) VALUES (?, ?, ?, ?)')
+          .run(Number(r.lastInsertRowid), kind, i === 0 ? 'customer' : 'seller', new Date(at).toISOString().replace(/\.\d{3}Z$/, 'Z'));
+      });
+      if (n === 1) db.prepare('UPDATE orders SET seller_note = ? WHERE id = ?').run('Постоянная покупательница, положить открытку', Number(r.lastInsertRowid));
       for (const l of lines) {
         db.prepare('INSERT INTO order_items (order_id, product_id, variant_id, title, size, color, price, qty) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
           .run(Number(r.lastInsertRowid), l.p.id, l.v.id, l.p.title, l.v.size, l.v.color, l.p.price, l.qty);
       }
     }
   });
+  savePromo(db, null, { code: 'ЛЁН10', kind: 'percent', value: 10 });
+  savePromo(db, null, { code: 'ПРИВЕТ', kind: 'fixed', value: 300, minTotal: 3000, oncePerUser: true });
 }
 
-const TABLES = ['order_items', 'orders', 'images', 'variants', 'products', 'categories', 'settings', 'outbox', 'bot_state', 'users'];
+const TABLES = ['order_events', 'order_items', 'orders', 'promo_codes', 'broadcasts', 'images', 'variants', 'products', 'categories', 'settings', 'outbox', 'bot_state', 'users'];
 
 /** Полный сброс демо-данных. */
 export function resetDemo(db: DB): void {

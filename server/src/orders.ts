@@ -1,15 +1,32 @@
 // Заказы: создание с проверкой цен и остатков, смена статусов, статистика.
-import type { Me, Order, OrderInput, OrderItem, OrderStatus, Stats } from '../../shared/types.ts';
-import { ORDER_STATUSES, STATUS_FLOW } from '../../shared/types.ts';
-import { deliveryPrice, formatPrice } from '../../shared/money.ts';
+import type { Me, Order, OrderEvent, OrderEventKind, OrderInput, OrderItem, OrderStatus, ShopSettings, Stats } from '../../shared/types.ts';
+import { ONLINE_PAYMENT, ORDER_STATUSES, STATUS_FLOW } from '../../shared/types.ts';
+import { formatPrice, orderTotals } from '../../shared/money.ts';
 import { validateOrderInput } from '../../shared/validate.ts';
 import { AppError, nowIso, tx, type DB } from './db.ts';
+import { bumpPromoUse, resolvePromo, toPublic } from './promos.ts';
+import { scopeSql } from './access.ts';
 import { getSettings } from './shop.ts';
+
+export const MAX_OPEN_ORDERS = 3;
+/** Не больше стольких единиц товара в одном заказе */
+export const MAX_ORDER_UNITS = 50;
+
+/** Способы оплаты, доступные покупателю: из настроек и «Картой онлайн», если подключена оплата. */
+export function availablePayments(settings: ShopSettings, onlinePayment: boolean): string[] {
+  const list = settings.payments.filter((p) => p !== ONLINE_PAYMENT);
+  return onlinePayment ? [ONLINE_PAYMENT, ...list] : list;
+}
+
+export function addEvent(db: DB, orderId: number, kind: OrderEventKind, actor: OrderEvent['actor']): void {
+  db.prepare('INSERT INTO order_events (order_id, kind, actor, created_at) VALUES (?, ?, ?, ?)').run(orderId, kind, actor, nowIso());
+}
 
 interface OrderRow {
   id: number; user_id: number | null; username: string | null; customer_name: string; phone: string;
   delivery_id: string; delivery_title: string; delivery_price: number; address: string; comment: string;
   payment: string; items_total: number; total: number; status: OrderStatus; created_at: string; updated_at: string;
+  discount: number; promo_code: string | null; seller_note: string; paid_at: string | null;
 }
 
 function hydrate(db: DB, rows: OrderRow[]): Order[] {
@@ -17,6 +34,8 @@ function hydrate(db: DB, rows: OrderRow[]): Order[] {
   const ids = rows.map((r) => r.id);
   const items = db.prepare(`SELECT oi.* FROM order_items oi WHERE order_id IN (${ids.map(() => '?').join(',')}) ORDER BY id`).all(...ids) as any[];
   const imageFor = itemImageResolver(db, [...new Set(items.map((i) => i.product_id).filter(Boolean))]);
+  const events = db.prepare(`SELECT order_id, kind, actor, created_at FROM order_events WHERE order_id IN (${ids.map(() => '?').join(',')}) ORDER BY id`)
+    .all(...ids) as { order_id: number; kind: OrderEventKind; actor: OrderEvent['actor']; created_at: string }[];
   return rows.map((r) => ({
     id: r.id,
     userId: r.user_id,
@@ -30,14 +49,19 @@ function hydrate(db: DB, rows: OrderRow[]): Order[] {
     comment: r.comment,
     payment: r.payment,
     itemsTotal: r.items_total,
+    discount: r.discount,
+    promoCode: r.promo_code,
     total: r.total,
     status: r.status,
+    paidAt: r.paid_at,
+    sellerNote: r.seller_note,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     items: items.filter((i) => i.order_id === r.id).map((i): OrderItem => ({
       productId: i.product_id, variantId: i.variant_id, title: i.title, size: i.size, color: i.color,
       price: i.price, qty: i.qty, imageId: imageFor(i.product_id, i.color),
     })),
+    events: events.filter((e) => e.order_id === r.id).map((e) => ({ kind: e.kind, actor: e.actor, createdAt: e.created_at })),
   }));
 }
 
@@ -62,21 +86,23 @@ export function getOrder(db: DB, id: number): Order | null {
   return row ? hydrate(db, [row])[0] : null;
 }
 
-export function listOrders(db: DB, opts: { userId?: number; status?: string; limit?: number } = {}): Order[] {
+export function listOrders(db: DB, opts: { userId?: number; status?: string; limit?: number; visibleTo?: number } = {}): Order[] {
   const where: string[] = [];
   const args: (string | number)[] = [];
+  const scope = scopeSql(opts.visibleTo);
+  if (scope.sql) { where.push(scope.sql); args.push(...scope.args); }
   if (opts.userId !== undefined) { where.push('user_id = ?'); args.push(opts.userId); }
   if (opts.status === 'active') where.push("status IN ('new','confirmed','shipped')");
   else if (opts.status && (ORDER_STATUSES as string[]).includes(opts.status)) { where.push('status = ?'); args.push(opts.status); }
-  const sql = `SELECT * FROM orders ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT ?`;
+  const sql = `SELECT * FROM orders ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC, id DESC LIMIT ?`;
   args.push(Math.min(opts.limit ?? 100, 500));
   return hydrate(db, db.prepare(sql).all(...args) as unknown as OrderRow[]);
 }
 
-export function createOrder(db: DB, input: Partial<OrderInput>, user: Me | null): Order {
+export function createOrder(db: DB, input: Partial<OrderInput>, user: Me | null, opts: { onlinePayment?: boolean } = {}): Order {
   if (input.website) throw new AppError(400, 'Заказ не принят');
   const settings = getSettings(db);
-  const check = validateOrderInput(input, settings);
+  const check = validateOrderInput(input, { deliveries: settings.deliveries, payments: availablePayments(settings, !!opts.onlinePayment) });
   if (!check.ok) {
     const [field, message] = Object.entries(check.errors)[0];
     throw new AppError(400, message!, field, check.errors);
@@ -85,6 +111,13 @@ export function createOrder(db: DB, input: Partial<OrderInput>, user: Me | null)
   const delivery = settings.deliveries.find((d) => d.id === v.deliveryId)!;
 
   return tx(db, () => {
+    // Защита от «бронирования» всего склада: у одного покупателя не больше MAX_OPEN_ORDERS необработанных заказов
+    if (user) {
+      const open = (db.prepare("SELECT COUNT(*) AS n FROM orders WHERE user_id = ? AND status = 'new'").get(user.id) as { n: number }).n;
+      if (open >= MAX_OPEN_ORDERS) {
+        throw new AppError(429, 'У вас уже несколько заказов ждут подтверждения. Дождитесь ответа продавца или отмените лишние');
+      }
+    }
     const lines: { productId: number; variantId: number; title: string; size: string; color: string; price: number; qty: number }[] = [];
     const problems: { variantId: number; message: string; available: number }[] = [];
     for (const it of v.items) {
@@ -106,19 +139,26 @@ export function createOrder(db: DB, input: Partial<OrderInput>, user: Me | null)
       lines.push({ productId: row.pid, variantId: row.id, title: row.title, size: row.size, color: row.color, price: row.price, qty: it.qty });
     }
     if (problems.length) throw new AppError(409, problems[0].message, 'items', problems);
+    if (lines.reduce((s, l) => s + l.qty, 0) > MAX_ORDER_UNITS) {
+      throw new AppError(400, `В одном заказе — не больше ${MAX_ORDER_UNITS} шт. Для оптового заказа напишите продавцу`, 'items');
+    }
 
     const itemsTotal = lines.reduce((s, l) => s + l.price * l.qty, 0);
     if (settings.minOrder > 0 && itemsTotal < settings.minOrder) {
       throw new AppError(400, `Минимальная сумма заказа — ${formatPrice(settings.minOrder)}`, 'items');
     }
-    const dPrice = deliveryPrice(delivery, itemsTotal, settings);
+    // Промокод проверяется внутри транзакции: лимит использований не превысить одновременными заказами
+    const promo = v.promoCode ? resolvePromo(db, v.promoCode, { itemsTotal, userId: user?.id }) : null;
+    const t = orderTotals(itemsTotal, promo ? toPublic(promo) : null, delivery, settings);
     const now = nowIso();
     const r = db.prepare(`INSERT INTO orders (user_id, username, customer_name, phone, delivery_id, delivery_title, delivery_price,
-      address, comment, payment, items_total, total, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`)
-      .run(user?.id ?? null, user?.username ?? null, v.name, v.phone, delivery.id, delivery.title, dPrice,
-        v.address, v.comment, v.payment, itemsTotal, itemsTotal + dPrice, now, now);
+      address, comment, payment, items_total, discount, promo_code, total, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`)
+      .run(user?.id ?? null, user?.username ?? null, v.name, v.phone, delivery.id, delivery.title, t.delivery,
+        v.address, v.comment, v.payment, itemsTotal, t.discount, promo?.code ?? null, t.total, now, now);
     const orderId = Number(r.lastInsertRowid);
+    bumpPromoUse(db, promo?.code ?? null, 1);
+    addEvent(db, orderId, 'new', 'customer');
     for (const l of lines) {
       db.prepare('INSERT INTO order_items (order_id, product_id, variant_id, title, size, color, price, qty) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
         .run(orderId, l.productId, l.variantId, l.title, l.size, l.color, l.price, l.qty);
@@ -138,6 +178,7 @@ export function setOrderStatus(db: DB, id: number, status: OrderStatus, opts: { 
       if (status !== 'cancelled' || order.status !== 'new') {
         throw new AppError(409, 'Этот заказ уже принят в работу — напишите продавцу, чтобы его отменить');
       }
+      if (order.paidAt) throw new AppError(409, 'Заказ уже оплачен — напишите продавцу, чтобы его отменить и вернуть деньги');
     }
     if (order.status === status) return { order, prev: order.status };
     if (!STATUS_FLOW[order.status].includes(status)) {
@@ -147,6 +188,7 @@ export function setOrderStatus(db: DB, id: number, status: OrderStatus, opts: { 
       for (const it of order.items) {
         if (it.variantId) db.prepare('UPDATE variants SET stock = stock + ? WHERE id = ? AND stock IS NOT NULL').run(it.qty, it.variantId);
       }
+      bumpPromoUse(db, order.promoCode, -1);
     }
     if (order.status === 'cancelled') {
       for (const it of order.items) {
@@ -155,8 +197,10 @@ export function setOrderStatus(db: DB, id: number, status: OrderStatus, opts: { 
         if (v && v.stock !== null && v.stock < it.qty) throw new AppError(409, `Не хватает товара «${it.title}», чтобы вернуть заказ`);
         db.prepare('UPDATE variants SET stock = stock - ? WHERE id = ? AND stock IS NOT NULL').run(it.qty, it.variantId);
       }
+      bumpPromoUse(db, order.promoCode, 1);
     }
     db.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?').run(status, nowIso(), id);
+    addEvent(db, id, status, opts.byCustomer !== undefined ? 'customer' : 'seller');
     return { order: getOrder(db, id)!, prev: order.status };
   });
 }
@@ -168,6 +212,37 @@ export function tzOffsetMinutes(timeZone: string, date: Date): number {
   }).formatToParts(date).map((p) => [p.type, p.value]));
   const local = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute);
   return Math.round((local - Math.floor(date.getTime() / 60000) * 60000) / 60000);
+}
+
+export function setSellerNote(db: DB, id: number, note: unknown): Order {
+  const text = typeof note === 'string' ? note.trim() : '';
+  if (text.length > 1000) throw new AppError(400, 'Заметка — не длиннее 1000 символов', 'sellerNote');
+  if (!db.prepare('UPDATE orders SET seller_note = ? WHERE id = ?').run(text, id).changes) throw new AppError(404, 'Заказ не найден');
+  return getOrder(db, id)!;
+}
+
+/**
+ * Проверка перед онлайн-оплатой: заказ существует, не отменён, не оплачен и сумма совпадает.
+ * Возвращает текст ошибки для покупателя или null, если можно платить.
+ */
+export function paymentProblem(db: DB, orderId: number, amountKopecks: number, currency: string): string | null {
+  const o = getOrder(db, orderId);
+  if (!o) return 'Заказ не найден';
+  if (o.status === 'cancelled') return 'Заказ отменён';
+  if (o.paidAt) return 'Заказ уже оплачен';
+  if (currency !== 'RUB' || amountKopecks !== o.total * 100) return 'Сумма заказа изменилась — откройте магазин заново';
+  return null;
+}
+
+/** Отмечает оплату. Повторное уведомление об оплате не меняет заказ (возвращает null). */
+export function markPaid(db: DB, orderId: number, chargeId: string): Order | null {
+  return tx(db, () => {
+    const r = db.prepare('UPDATE orders SET paid_at = ?, payment_charge_id = ?, updated_at = ? WHERE id = ? AND paid_at IS NULL')
+      .run(nowIso(), chargeId, nowIso(), orderId);
+    if (!r.changes) return null;
+    addEvent(db, orderId, 'paid', 'customer');
+    return getOrder(db, orderId);
+  });
 }
 
 export function getStats(db: DB, now = new Date(), timeZone = 'Europe/Moscow'): Stats {

@@ -100,6 +100,7 @@ export interface OrderInput {
   address: string;
   comment: string;
   payment: string;
+  promoCode?: string;
   /** Поле-ловушка для спам-ботов, у людей всегда пустое */
   website?: string;
 }
@@ -115,6 +116,14 @@ export interface OrderItem {
   imageId: number | null;
 }
 
+export type OrderEventKind = OrderStatus | 'paid';
+
+export interface OrderEvent {
+  kind: OrderEventKind;
+  actor: 'customer' | 'seller' | 'system';
+  createdAt: string;
+}
+
 export interface Order {
   id: number;
   userId: number | null;
@@ -128,12 +137,51 @@ export interface Order {
   comment: string;
   payment: string;
   itemsTotal: number;
+  /** Скидка по промокоду, ₽ */
+  discount: number;
+  promoCode: string | null;
   total: number;
   status: OrderStatus;
+  /** Когда оплачен онлайн (null — не оплачен онлайн) */
+  paidAt: string | null;
+  /** Заметка продавца — покупателю не показывается */
+  sellerNote?: string;
   createdAt: string;
   updatedAt: string;
   items: OrderItem[];
+  events: OrderEvent[];
 }
+
+export type PromoKind = 'percent' | 'fixed';
+
+/** То, что видит покупатель после ввода промокода. */
+export interface PromoPublic {
+  code: string;
+  kind: PromoKind;
+  value: number;
+  minTotal: number;
+}
+
+export interface PromoCode extends PromoPublic {
+  id: number;
+  maxUses: number | null;
+  used: number;
+  oncePerUser: boolean;
+  expiresAt: string | null;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface AdminUser {
+  id: number;
+  name: string;
+  username: string | null;
+  /** env — задан в ADMIN_IDS, его нельзя убрать из приложения */
+  source: 'env' | 'bot';
+}
+
+/** Название способа оплаты онлайн (появляется, если подключена оплата) */
+export const ONLINE_PAYMENT = 'Картой онлайн';
 
 export interface Me {
   id: number;

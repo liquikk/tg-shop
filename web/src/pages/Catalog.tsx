@@ -12,6 +12,8 @@ export function isSoldOut(p: Product) {
 }
 
 export function ProductCard({ p, index = 0 }: { p: Product; index?: number }) {
+  const { favorites } = useStore();
+  const fav = favorites.includes(p.id);
   const soldOut = isSoldOut(p);
   const sale = discountPercent(p.price, p.oldPrice);
   const colors = [...new Set(p.variants.map((v) => v.color).filter(Boolean))];
@@ -21,6 +23,7 @@ export function ProductCard({ p, index = 0 }: { p: Product; index?: number }) {
         <Img id={p.images[0]} alt={p.title} eager={index < 4} />
         {p.badge || sale ? <span className={`badge ${sale ? 'badge-sale' : ''}`}>{p.badge || `−${sale}%`}</span> : null}
         {soldOut ? <span className="card-soldout">Нет в наличии</span> : null}
+        {fav ? <span className="card-fav" aria-label="В избранном"><Icon name="heart" size={16} stroke={2.2} /></span> : null}
       </div>
       <div className="card-body">
         <Price value={p.price} old={p.oldPrice} />
@@ -32,8 +35,8 @@ export function ProductCard({ p, index = 0 }: { p: Product; index?: number }) {
 }
 
 export function Catalog() {
-  const { shop } = useStore();
-  const [cat, setCat] = useState<number | 'all'>('all');
+  const { shop, favorites } = useStore();
+  const [cat, setCat] = useState<number | 'all' | 'fav'>('all');
   const [q, setQ] = useState('');
   const { settings, categories, products } = shop!;
 
@@ -41,11 +44,12 @@ export function Catalog() {
   const list = useMemo(() => {
     const query = q.trim().toLowerCase();
     return products
-      .filter((p) => cat === 'all' || p.categoryId === cat)
+      .filter((p) => cat === 'all' || (cat === 'fav' ? favorites.includes(p.id) : p.categoryId === cat))
       .filter((p) => !query || p.title.toLowerCase().includes(query) || p.description.toLowerCase().includes(query))
       // Закончившиеся товары — в конце списка
       .sort((a, b) => Number(isSoldOut(a)) - Number(isSoldOut(b)));
-  }, [products, cat, q]);
+  }, [products, cat, q, favorites]);
+  const favCount = products.filter((p) => favorites.includes(p.id)).length;
 
   return (
     <div className="catalog">
@@ -70,7 +74,7 @@ export function Catalog() {
         ) : null}
       </div>
 
-      {usedCats.length > 1 ? (
+      {usedCats.length > 1 || favCount ? (
         <div className="chips-scroll">
           <div className="chips">
             <button className={`chip ${cat === 'all' ? 'is-active' : ''}`} onClick={() => { tg.haptic.select(); setCat('all'); }}>Все</button>
@@ -80,6 +84,11 @@ export function Catalog() {
                 {c.title}
               </button>
             ))}
+            {favCount ? (
+              <button className={`chip ${cat === 'fav' ? 'is-active' : ''}`} onClick={() => { tg.haptic.select(); setCat('fav'); }}>
+                <Icon name="heart" size={15} /> Избранное <span className="chip-count">{favCount}</span>
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -96,7 +105,7 @@ export function Catalog() {
           {list.map((p, i) => <ProductCard key={p.id} p={p} index={i} />)}
         </div>
       ) : (
-        <Empty icon="search" title={q ? 'Ничего не нашлось' : 'Здесь пока пусто'} text={q ? 'Попробуйте другой запрос' : 'Скоро появятся товары'} />
+        <Empty icon={cat === 'fav' ? 'heart' : 'search'} title={q ? 'Ничего не нашлось' : cat === 'fav' ? 'В избранном пусто' : 'Здесь пока пусто'} text={q ? 'Попробуйте другой запрос' : 'Скоро появятся товары'} />
       )}
     </div>
   );

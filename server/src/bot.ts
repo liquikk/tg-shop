@@ -2,16 +2,18 @@
 import { Bot, GrammyError, InlineKeyboard, InputFile, Keyboard, webhookCallback, type Context } from 'grammy';
 import crypto from 'node:crypto';
 import type http from 'node:http';
-import type { OrderStatus } from '../../shared/types.ts';
+import type { Order, OrderStatus } from '../../shared/types.ts';
 import { ORDER_STATUSES, STATUS_LABELS } from '../../shared/types.ts';
 import { formatPrice } from '../../shared/money.ts';
-import { isAdmin, setAdmin, upsertUser } from './auth.ts';
+import { DEMO_CUSTOMER, isAdmin, setAdmin, upsertUser } from './auth.ts';
+import { assertDemoAllowed, canSeeOrder } from './access.ts';
+import { RateLimiter } from './ratelimit.ts';
 import { AppError, type DB } from './db.ts';
-import { onStatusChanged, webAppUrl, type Ctx } from './events.ts';
+import { onOrderPaid, onStatusChanged, webAppUrl, type Ctx } from './events.ts';
 import { addImage } from './images.ts';
 import { PermanentSendError, flushOutbox, esc, sellerOrderMarkup, sellerOrderText, type Markup } from './notify.ts';
-import { listOrders, setOrderStatus, getOrder } from './orders.ts';
-import { getSettings, listCategories, saveProduct } from './shop.ts';
+import { listOrders, setOrderStatus, getOrder, markPaid, paymentProblem } from './orders.ts';
+import { getProduct, getSettings, listCategories, saveProduct } from './shop.ts';
 
 // ---------- Пошаговое добавление товара ----------
 
@@ -49,6 +51,8 @@ export function parsePrice(text: string): number | null {
   return Math.round(n);
 }
 
+const ALLOWED_UPDATES = ['message', 'callback_query', 'pre_checkout_query'] as const;
+
 const SELLER_KEYBOARD = new Keyboard().text('➕ Добавить товар').text('📦 Заказы').resized().persistent();
 
 export function createBot(ctx: Ctx) {
@@ -56,7 +60,12 @@ export function createBot(ctx: Ctx) {
   const bot = new Bot(cfg.botToken);
   const url = webAppUrl(cfg);
 
-  const seller = (c: Context) => !!c.from && isAdmin(db, cfg, c.from.id);
+  // Настоящий продавец. В демо-магазине любой посетитель — «продавец в песочнице»: видит только демо-заказы и свои
+  const realSeller = (c: Context) => !!c.from && isAdmin(db, cfg, c.from.id);
+  const seller = (c: Context) => !!c.from && (realSeller(c) || (cfg.demo && c.from.id !== DEMO_CUSTOMER.id));
+  const visibleTo = (c: Context) => (realSeller(c) ? undefined : c.from!.id);
+  // Подбор пароля: не больше 5 попыток в час с одного аккаунта
+  const adminLimiter = new RateLimiter(5, 3600_000);
   const shopButton = (text = '🛍 Открыть магазин') => (url ? new InlineKeyboard().webApp(text, url) : undefined);
 
   bot.use(async (c, next) => {
@@ -66,7 +75,17 @@ export function createBot(ctx: Ctx) {
 
   bot.command('start', async (c) => {
     const s = getSettings(db);
-    const lines = [`${s.logoEmoji} <b>${esc(s.name)}</b>`, s.tagline ? esc(s.tagline) : '', '', 'Каталог, корзина и заказ — в один тап, прямо в Telegram.'];
+    // Ссылка на товар: t.me/бот?start=p12 → кнопка сразу на карточку
+    const deep = /^p(\d{1,9})$/.exec((c.match || '').trim());
+    const product = deep ? getProduct(db, Number(deep[1])) : null;
+    if (product && product.active && url) {
+      await c.reply(`${esc(s.logoEmoji)} <b>${esc(product.title)}</b> — ${formatPrice(product.price)}`, {
+        parse_mode: 'HTML',
+        reply_markup: new InlineKeyboard().webApp('👀 Посмотреть товар', `${url}/#/p/${product.id}`).row().webApp('🛍 Весь каталог', url),
+      });
+      return;
+    }
+    const lines = [`${esc(s.logoEmoji)} <b>${esc(s.name)}</b>`, s.tagline ? esc(s.tagline) : '', '', 'Каталог, корзина и заказ — в один тап, прямо в Telegram.'];
     if (!url) lines.push('', '<i>Магазин ещё не опубликован: продавцу нужно указать PUBLIC_URL.</i>');
     await c.reply(lines.filter((l, i) => l || i > 1).join('\n'), { parse_mode: 'HTML', reply_markup: shopButton() });
     if (seller(c)) {
@@ -77,11 +96,19 @@ export function createBot(ctx: Ctx) {
   bot.command('admin', async (c) => {
     const pass = (c.match || '').trim();
     await c.deleteMessage().catch(() => {}); // пароль не остаётся в чате
+    // Только в личке с ботом: в группе пароль увидели бы другие
+    if (c.chat.type !== 'private') return;
+    if (!adminLimiter.take(String(c.from!.id))) {
+      await c.reply('Слишком много попыток. Попробуйте через час.');
+      return;
+    }
     if (!cfg.adminPassword || !pass || !safeEqual(pass, cfg.adminPassword)) {
+      console.warn(`Бот: неверный пароль продавца от ${c.from!.id}`);
       await c.reply('Неверный пароль.');
       return;
     }
     setAdmin(db, c.from!);
+    console.log(`Бот: новый продавец ${c.from!.id} (@${c.from!.username ?? '—'})`);
     await c.reply('Готово! Теперь вы продавец: заказы будут приходить в этот чат.\n\n/add — добавить товар\n/orders — активные заказы', { reply_markup: SELLER_KEYBOARD });
   });
 
@@ -95,7 +122,7 @@ export function createBot(ctx: Ctx) {
 
   const showOrders = async (c: Context) => {
     if (!seller(c)) return;
-    const orders = listOrders(db, { status: 'active', limit: 20 });
+    const orders = listOrders(db, { status: 'active', limit: 20, visibleTo: visibleTo(c) });
     if (!orders.length) {
       await c.reply('Активных заказов нет 🌿', { reply_markup: url ? new InlineKeyboard().webApp('📋 Все заказы', `${url}/#/admin/orders`) : undefined });
       return;
@@ -112,6 +139,8 @@ export function createBot(ctx: Ctx) {
     const orderId = Number(c.match[1]);
     const status = c.match[2] as OrderStatus;
     if (!ORDER_STATUSES.includes(status)) return c.answerCallbackQuery();
+    const current = getOrder(db, orderId);
+    if (!current || (!realSeller(c) && !canSeeOrder(cfg, c.from, current))) return c.answerCallbackQuery({ text: 'Заказ не найден' });
     try {
       const { order, prev } = setOrderStatus(db, orderId, status);
       onStatusChanged(ctx, order, prev, 'seller');
@@ -214,6 +243,14 @@ export function createBot(ctx: Ctx) {
 
   const finishAdd = async (c: Context, st: AddState, categoryId: number | null) => {
     setState(db, c.chat!.id, null);
+    if (!realSeller(c)) {
+      try {
+        assertDemoAllowed(db, cfg, 'product');
+      } catch (e) {
+        await c.reply((e as Error).message);
+        return;
+      }
+    }
     const product = saveProduct(db, null, {
       title: st.title!,
       description: '',
@@ -230,7 +267,9 @@ export function createBot(ctx: Ctx) {
         const file = await c.api.getFile(fileId);
         const res = await fetch(`https://api.telegram.org/file/bot${cfg.botToken}/${file.file_path}`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        addImage(db, product.id, new Uint8Array(await res.arrayBuffer()));
+        const data = new Uint8Array(await res.arrayBuffer());
+        if (!realSeller(c)) assertDemoAllowed(db, cfg, 'image', { bytes: data.length });
+        addImage(db, product.id, data);
       } catch (e) {
         failed++;
         console.error('Фото не загрузилось:', (e as Error).message);
@@ -279,6 +318,23 @@ export function createBot(ctx: Ctx) {
     }
   });
 
+  // ----- Онлайн-оплата (Telegram Payments) -----
+
+  bot.on('pre_checkout_query', async (c) => {
+    const q = c.preCheckoutQuery;
+    const m = /^order:(\d+)$/.exec(q.invoice_payload);
+    const problem = m ? paymentProblem(db, Number(m[1]), q.total_amount, q.currency) : 'Неизвестный платёж';
+    await c.answerPreCheckoutQuery(!problem, problem ? { error_message: problem } : undefined);
+  });
+
+  bot.on('message:successful_payment', async (c) => {
+    const p = c.message.successful_payment;
+    const m = /^order:(\d+)$/.exec(p.invoice_payload);
+    if (!m) return;
+    const order = markPaid(db, Number(m[1]), p.telegram_payment_charge_id);
+    if (order) onOrderPaid(ctx, order);
+  });
+
   bot.catch((err) => console.error('Ошибка бота:', err.error));
 
   return bot;
@@ -294,12 +350,15 @@ function safeEqual(a: string, b: string): boolean {
 export async function startBot(ctx: Ctx): Promise<{
   webhook: ((req: http.IncomingMessage, res: http.ServerResponse, pathname: string) => boolean) | undefined;
   sendDocument: (chatId: number, name: string, data: Uint8Array, caption?: string) => Promise<void>;
+  botUsername?: string;
+  createInvoiceLink: (order: Order) => Promise<string>;
   stop: () => Promise<void>;
 }> {
   const { db, cfg } = ctx;
   const bot = createBot(ctx);
   const url = webAppUrl(cfg);
 
+  await bot.init().catch(logTg);
   await bot.api.setMyCommands([{ command: 'start', description: 'Открыть магазин' }, { command: 'help', description: 'Помощь' }]).catch(logTg);
   if (url) {
     await bot.api.setChatMenuButton({ menu_button: { type: 'web_app', text: 'Магазин', web_app: { url } } }).catch(logTg);
@@ -310,7 +369,7 @@ export async function startBot(ctx: Ctx): Promise<{
     try {
       await bot.api.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: markup ?? undefined, link_preview_options: { is_disabled: true } });
     } catch (e) {
-      if (e instanceof GrammyError && [400, 403].includes(e.error_code)) throw new PermanentSendError(e.description);
+      if (e instanceof GrammyError && [400, 403].includes(e.error_code)) throw new PermanentSendError(e.description, e.error_code === 403);
       throw e;
     }
   };
@@ -331,11 +390,11 @@ export async function startBot(ctx: Ctx): Promise<{
       handle(req, res).catch((e: unknown) => { console.error(e); res.statusCode = 500; res.end(); });
       return true;
     };
-    await bot.api.setWebhook(`${url}${hookPath}`, { secret_token: secret, allowed_updates: ['message', 'callback_query'] }).catch(logTg);
+    await bot.api.setWebhook(`${url}${hookPath}`, { secret_token: secret, allowed_updates: ALLOWED_UPDATES }).catch(logTg);
     console.log('Бот: webhook', `${url}/tg/…`);
   } else {
     await bot.api.deleteWebhook().catch(logTg);
-    bot.start({ allowed_updates: ['message', 'callback_query'], onStart: (me) => console.log(`Бот @${me.username}: long polling`) }).catch(logTg);
+    bot.start({ allowed_updates: ALLOWED_UPDATES, onStart: (me) => console.log(`Бот @${me.username}: long polling`) }).catch(logTg);
   }
 
   return {
@@ -343,6 +402,8 @@ export async function startBot(ctx: Ctx): Promise<{
     sendDocument: async (chatId, name, data, caption) => {
       await bot.api.sendDocument(chatId, new InputFile(data, name), { caption });
     },
+    botUsername: bot.isInited() ? bot.botInfo.username : undefined,
+    createInvoiceLink: (order) => createInvoice(bot, cfg.paymentToken, getSettings(db).name, order),
     stop: async () => {
       clearInterval(timer);
       if (bot.isRunning()) await bot.stop();
@@ -352,4 +413,17 @@ export async function startBot(ctx: Ctx): Promise<{
 
 function logTg(e: unknown) {
   console.error('Telegram:', e instanceof Error ? e.message : e);
+}
+
+/** Ссылка на счёт для WebApp.openInvoice. Цены в копейках; payload связывает платёж с заказом. */
+export function createInvoice(bot: Bot, providerToken: string, shopName: string, order: Order): Promise<string> {
+  const items = order.items.map((i) => `${i.title}${i.qty > 1 ? ` ×${i.qty}` : ''}`).join(', ');
+  return bot.api.createInvoiceLink(
+    `Заказ №${order.id}`.slice(0, 32),
+    `${shopName}: ${items}`.slice(0, 255),
+    `order:${order.id}`,
+    providerToken,
+    'RUB',
+    [{ label: `Заказ №${order.id}`, amount: order.total * 100 }],
+  );
 }

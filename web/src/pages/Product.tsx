@@ -1,11 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { Product } from '../../../shared/types.ts';
+import type { AppConfig } from '../store.tsx';
+import { api } from '../api.ts';
 import { discountPercent, formatPrice } from '../../../shared/money.ts';
 import { colorHex } from '../colors.ts';
 import { navigate } from '../router.tsx';
 import { useStore } from '../store.tsx';
 import { tg } from '../tg.ts';
 import { Icon } from '../ui/Icon.tsx';
-import { Empty, Img, MainButton, PageHeader, Price, Stepper, useBackButton } from '../ui/kit.tsx';
+import { Empty, Img, Loading, MainButton, PageHeader, Price, Stepper, useBackButton } from '../ui/kit.tsx';
 import { ProductCard } from './Catalog.tsx';
 
 function Gallery({ images, title, index, onIndex }: { images: number[]; title: string; index: number; onIndex: (i: number) => void }) {
@@ -59,10 +62,32 @@ function stockText(stock: number | null): { text: string; tone: string } {
   return { text: 'В наличии', tone: 'good' };
 }
 
+/** Ссылка на товар: в мини-приложение, если оно зарегистрировано, иначе в бота или на сайт. */
+export function productLink(cfg: AppConfig, id: number): string {
+  if (cfg.botUsername && cfg.miniAppName) return `https://t.me/${cfg.botUsername}/${cfg.miniAppName}?startapp=p${id}`;
+  if (cfg.botUsername) return `https://t.me/${cfg.botUsername}?start=p${id}`;
+  return `${location.origin}/#/p/${id}`;
+}
+
 export function ProductPage({ id }: { id: number }) {
-  const { shop, addToCart, cart, toast } = useStore();
-  const p = shop!.products.find((x) => x.id === id);
+  const { shop, me } = useStore();
+  const listed = shop!.products.find((x) => x.id === id);
+  // Скрытый товар продавец может посмотреть так, как его увидят покупатели
+  const [hidden, setHidden] = useState<Product | null | undefined>(listed || !me?.isAdmin ? null : undefined);
+  useEffect(() => {
+    if (listed || !me?.isAdmin) return;
+    api<Product>(`/api/admin/products/${id}`).then(setHidden, () => setHidden(null));
+  }, [id, listed, me?.isAdmin]);
   useBackButton('/');
+  if (listed) return <ProductView key={id} p={listed} />;
+  if (hidden === undefined) return <Loading />;
+  if (hidden) return <ProductView key={id} p={hidden} preview />;
+  return <><PageHeader title="Товар" backTo="/" /><Empty icon="search" title="Товар не найден" text="Возможно, его уже сняли с продажи" /></>;
+}
+
+function ProductView({ p: product, preview }: { p: Product; preview?: boolean }) {
+  const { shop, addToCart, cart, toast, favorites, toggleFavorite, config } = useStore();
+  const p: Product | undefined = product;
 
   const colors = useMemo(() => [...new Set(p?.variants.map((v) => v.color).filter(Boolean) ?? [])], [p]);
   const sizes = useMemo(() => [...new Set(p?.variants.map((v) => v.size).filter(Boolean) ?? [])], [p]);
@@ -73,7 +98,18 @@ export function ProductPage({ id }: { id: number }) {
   const [photo, setPhoto] = useState(0);
   const [sizeError, setSizeError] = useState(false);
 
-  if (!p) return <><PageHeader title="Товар" backTo="/" /><Empty icon="search" title="Товар не найден" text="Возможно, его уже сняли с продажи" /></>;
+  if (!p) return null;
+  const fav = favorites.includes(p.id);
+
+  const share = async () => {
+    tg.haptic.tap();
+    const res = await tg.share(productLink(config, p.id), `${p.title} — ${formatPrice(p.price)}`);
+    if (res === 'copied') toast('Ссылка скопирована');
+  };
+  const like = () => {
+    tg.haptic.select();
+    toast(toggleFavorite(p.id) ? 'Добавлено в избранное' : 'Убрано из избранного');
+  };
 
   const variant = p.variants.find((v) => v.color === color && v.size === (sizes.length ? size : '')) ?? null;
   const sizeStock = (s: string) => p.variants.find((v) => v.color === color && v.size === s)?.stock;
@@ -118,6 +154,13 @@ export function ProductPage({ id }: { id: number }) {
       {!tg.hasBackButton ? (
         <button className="float-back icon-btn" onClick={() => navigate('/', { replace: true })} aria-label="Назад"><Icon name="left" /></button>
       ) : null}
+      <div className="product-actions">
+        <button className={`icon-btn icon-btn-float ${fav ? 'is-fav' : ''}`} onClick={like} aria-label={fav ? 'Убрать из избранного' : 'В избранное'} aria-pressed={fav}>
+          <Icon name="heart" />
+        </button>
+        <button className="icon-btn icon-btn-float" onClick={share} aria-label="Поделиться"><Icon name="share" /></button>
+      </div>
+      {preview ? <div className="preview-banner"><Icon name="eyeOff" size={18} /> Товар скрыт — покупатели его не видят</div> : null}
       <Gallery images={p.images} title={p.title} index={Math.min(photo, Math.max(0, p.images.length - 1))} onIndex={setPhoto} />
 
       <div className="product-body">
@@ -187,7 +230,7 @@ export function ProductPage({ id }: { id: number }) {
         ) : null}
       </div>
 
-      <MainButton text={btnText} onClick={add} disabled={soldOut || (!!variant && maxQty <= 0)} />
+      <MainButton text={preview ? 'Скрыт от покупателей' : btnText} onClick={add} disabled={preview || soldOut || (!!variant && maxQty <= 0)} />
     </div>
   );
 }

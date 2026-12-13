@@ -16,6 +16,7 @@ import { AdminOrders, AdminOrder } from './admin/AdminOrders.tsx';
 import { AdminProducts } from './admin/AdminProducts.tsx';
 import { ProductEditor } from './admin/ProductEditor.tsx';
 import { AdminSettings } from './admin/AdminSettings.tsx';
+import { AdminMarketing } from './admin/AdminMarketing.tsx';
 import { DemoAside, DemoBar } from './DemoBar.tsx';
 
 function Screen({ path }: { path: string }) {
@@ -39,12 +40,13 @@ function Screen({ path }: { path: string }) {
     if (path === '/admin/products/new') return <ProductEditor id={null} />;
     if ((m = match('/admin/products/:id', path))) return <ProductEditor id={Number(m.id)} />;
     if (path === '/admin/settings') return <AdminSettings />;
+    if (path === '/admin/marketing') return <AdminMarketing />;
   }
   return <Empty icon="search" title="Страница не найдена" action={<Link className="btn btn-secondary" to="/">В каталог</Link>} />;
 }
 
 /** Нижнее меню видно только на «корневых» экранах. */
-const TAB_ROOTS = ['/', '/cart', '/orders', '/about', '/admin', '/admin/orders', '/admin/products', '/admin/settings'];
+const TAB_ROOTS = ['/', '/cart', '/orders', '/about', '/admin', '/admin/orders', '/admin/products', '/admin/settings', '/admin/marketing'];
 
 function TabBar({ path }: { path: string }) {
   const { cartCount, me } = useStore();

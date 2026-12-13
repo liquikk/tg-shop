@@ -26,6 +26,8 @@ if (cfg.botToken) {
   const bot = await startBot(ctx);
   webhook = bot.webhook;
   ctx.sendDocument = bot.sendDocument;
+  ctx.botUsername = bot.botUsername;
+  if (cfg.paymentToken) ctx.createInvoiceLink = bot.createInvoiceLink;
   stopBot = bot.stop;
 } else {
   console.log('BOT_TOKEN не задан: магазин работает без бота и уведомлений');
@@ -34,7 +36,7 @@ if (cfg.botToken) {
 const server = createServer({
   router: buildApi(ctx),
   staticDir: cfg.webDist,
-  trustProxy: !!process.env.RENDER || process.env.TRUST_PROXY === '1',
+  trustProxyHops: cfg.trustProxyHops,
   raw: webhook,
 });
 

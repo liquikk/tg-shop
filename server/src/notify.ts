@@ -24,7 +24,14 @@ export function enqueue(db: DB, chatId: number, text: string, markup?: Markup | 
 export type Sender = (chatId: number, text: string, markup: Markup | null) => Promise<void>;
 
 /** Ошибка, после которой повторять отправку бессмысленно (пользователь заблокировал бота и т. п.). */
-export class PermanentSendError extends Error {}
+export class PermanentSendError extends Error {
+  /** Пользователь заблокировал бота или удалил аккаунт — больше ему не пишем */
+  blocked: boolean;
+  constructor(message: string, blocked = false) {
+    super(message);
+    this.blocked = blocked;
+  }
+}
 
 const BACKOFF_SEC = [5, 30, 120, 600, 1800, 3600];
 
@@ -41,6 +48,7 @@ export async function flushOutbox(db: DB, send: Sender, now = Date.now()): Promi
     } catch (e) {
       const attempts = r.attempts + 1;
       const permanent = e instanceof PermanentSendError || attempts >= BACKOFF_SEC.length + 1;
+      if (e instanceof PermanentSendError && e.blocked) db.prepare('UPDATE users SET bot_blocked = 1 WHERE tg_id = ?').run(r.chat_id);
       db.prepare('UPDATE outbox SET attempts = ?, next_at = ?, failed = ?, error = ? WHERE id = ?')
         .run(attempts, now + (BACKOFF_SEC[attempts - 1] ?? 3600) * 1000, permanent ? 1 : 0, String((e as Error).message).slice(0, 500), r.id);
     }

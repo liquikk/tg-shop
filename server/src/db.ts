@@ -4,7 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 
 export type DB = DatabaseSync;
 
-const SCHEMA = `
+/** Версия 1 — исходная схема. Таблицы создаются, только если их ещё нет. */
+const SCHEMA_V1 = `
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -107,11 +108,65 @@ CREATE TABLE IF NOT EXISTS bot_state (
 );
 `;
 
+/** Версия 2 — промокоды, история заказа, заметка продавца, онлайн-оплата, недоступные для бота пользователи. */
+const SCHEMA_V2 = `
+ALTER TABLE orders ADD COLUMN discount INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE orders ADD COLUMN promo_code TEXT;
+ALTER TABLE orders ADD COLUMN seller_note TEXT NOT NULL DEFAULT '';
+ALTER TABLE orders ADD COLUMN paid_at TEXT;
+ALTER TABLE orders ADD COLUMN payment_charge_id TEXT;
+ALTER TABLE users ADD COLUMN bot_blocked INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE promo_codes (
+  id INTEGER PRIMARY KEY,
+  code TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  kind TEXT NOT NULL CHECK (kind IN ('percent', 'fixed')),
+  value INTEGER NOT NULL,
+  min_total INTEGER NOT NULL DEFAULT 0,
+  max_uses INTEGER,
+  used INTEGER NOT NULL DEFAULT 0,
+  once_per_user INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+CREATE TABLE order_events (
+  id INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+CREATE INDEX order_events_order ON order_events(order_id);
+CREATE TABLE broadcasts (
+  id INTEGER PRIMARY KEY,
+  text TEXT NOT NULL,
+  recipients INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+);
+`;
+
+/**
+ * Миграции по порядку. Номер применённой хранится в PRAGMA user_version,
+ * поэтому уже работающий магазин при обновлении получит только новые изменения.
+ * Добавлять — только в конец, старые не менять.
+ */
+export const MIGRATIONS = [SCHEMA_V1, SCHEMA_V2];
+
+export function migrate(db: DB): void {
+  const current = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+  for (let v = current; v < MIGRATIONS.length; v++) {
+    tx(db, () => {
+      db.exec(MIGRATIONS[v]);
+      db.exec(`PRAGMA user_version = ${v + 1}`);
+    });
+  }
+}
+
 export function openDb(file: string): DB {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
-  db.exec(SCHEMA);
+  migrate(db);
   return db;
 }
 

@@ -2,9 +2,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createBot } from '../src/bot.ts';
-import { createOrder, getOrder } from '../src/orders.ts';
-import { listProducts } from '../src/shop.ts';
-import { makeCtx, orderBody, seedShop } from './helpers.ts';
+import { ONLINE_PAYMENT } from '../../shared/types.ts';
+import { createOrder, getOrder, setOrderStatus } from '../src/orders.ts';
+import { listProducts, saveSettings } from '../src/shop.ts';
+import { customer, makeCtx, orderBody, seedShop } from './helpers.ts';
 
 const SELLER = { id: 1, is_bot: false, first_name: 'Мария' };
 const BUYER = { id: 42, is_bot: false, first_name: 'Анна' };
@@ -91,4 +92,76 @@ test('вход продавца по паролю', async () => {
   assert.ok(t.calls.some((c) => c.method === 'deleteMessage'), 'сообщение с паролем удаляется');
   await t.send(BUYER, '/add');
   assert.match(t.replies().at(-1)!, /Пришлите 1–8 фото/);
+});
+
+test('пароль продавца: только в личке и не больше 5 попыток в час', async () => {
+  const t = await setup({ adminIds: [] });
+  const group = { id: -100, type: 'group' as const, title: 'Чат' };
+  await t.bot.handleUpdate({ update_id: 900, message: { message_id: 900, date: 0, chat: group, from: BUYER, text: '/admin secret', entities: [{ type: 'bot_command', offset: 0, length: 6 }] } });
+  assert.ok(t.calls.some((c) => c.method === 'deleteMessage'), 'пароль из группы удаляется');
+  assert.equal(t.replies().length, 0, 'в группе бот не отвечает и не выдаёт права');
+  for (let i = 0; i < 5; i++) await t.send(BUYER, `/admin попытка${i}`);
+  await t.send(BUYER, '/admin secret');
+  assert.match(t.replies().at(-1)!, /Слишком много попыток/);
+  await t.send(BUYER, '/add');
+  assert.doesNotMatch(t.replies().at(-1)!, /фото/);
+});
+
+test('/start: эмодзи из настроек экранируется, ссылка на товар открывает карточку', async () => {
+  const t = await setup();
+  saveSettings(t.ctx.db, { name: 'Тест', logoEmoji: '<b>' });
+  await t.send(BUYER, '/start');
+  assert.match(t.replies().at(-1)!, /^&lt;b&gt; <b>Тест<\/b>/);
+  await t.send(BUYER, `/start p${t.socks.id}`);
+  const msg = t.calls.filter((c) => c.method === 'sendMessage').at(-1)!.payload;
+  assert.match(msg.text, /Носки/);
+  assert.equal(msg.reply_markup.inline_keyboard[0][0].web_app.url, `https://shop.example/#/p/${t.socks.id}`);
+});
+
+test('онлайн-оплата: проверка перед списанием и отметка об оплате', async () => {
+  const t = await setup();
+  const o = createOrder(t.ctx.db, orderBody([{ variantId: t.socks.variants[0].id, qty: 1 }], { payment: ONLINE_PAYMENT }), customer(BUYER.id), { onlinePayment: true });
+  const preCheckout = (amount: number, payload = `order:${o.id}`) => t.bot.handleUpdate({
+    update_id: Math.floor(Math.random() * 1e6),
+    pre_checkout_query: { id: 'q', from: BUYER, currency: 'RUB', total_amount: amount, invoice_payload: payload },
+  });
+  await preCheckout(o.total * 100 - 100);
+  assert.deepEqual(t.calls.at(-1)!.payload, { pre_checkout_query_id: 'q', ok: false, error_message: 'Сумма заказа изменилась — откройте магазин заново' });
+  await preCheckout(o.total * 100, 'order:999');
+  assert.equal(t.calls.at(-1)!.payload.ok, false);
+  await preCheckout(o.total * 100);
+  assert.equal(t.calls.at(-1)!.payload.ok, true);
+
+  const paid = () => t.bot.handleUpdate({
+    update_id: Math.floor(Math.random() * 1e6),
+    message: {
+      message_id: 5, date: 0, chat: { id: BUYER.id, type: 'private', first_name: 'Анна' }, from: BUYER,
+      successful_payment: { currency: 'RUB', total_amount: o.total * 100, invoice_payload: `order:${o.id}`, telegram_payment_charge_id: 'tg1', provider_payment_charge_id: 'p1' },
+    },
+  });
+  await paid();
+  await paid(); // Telegram может прислать повторно — второй раз ничего не меняется
+  const after = getOrder(t.ctx.db, o.id)!;
+  assert.ok(after.paidAt);
+  assert.equal(after.events.filter((e) => e.kind === 'paid').length, 1);
+  const outbox = (t.ctx.db.prepare("SELECT chat_id FROM outbox WHERE text LIKE '%оплачен онлайн%'").all() as any[]).map((r) => r.chat_id);
+  assert.deepEqual(outbox, [SELLER.id]);
+  // Оплаченный заказ покупатель уже не отменит сам
+  assert.throws(() => setOrderStatus(t.ctx.db, o.id, 'cancelled', { byCustomer: BUYER.id }));
+  await preCheckout(o.total * 100);
+  assert.equal(t.calls.at(-1)!.payload.error_message, 'Заказ уже оплачен');
+});
+
+test('демо-бот: посетитель — продавец в песочнице, чужие заказы не видит', async () => {
+  const t = await setup({ demo: true, adminIds: [] });
+  const stranger = createOrder(t.ctx.db, orderBody([{ variantId: t.socks.variants[0].id, qty: 1 }], { name: 'Чужой Человек' }), customer(500));
+  const mine = createOrder(t.ctx.db, orderBody([{ variantId: t.socks.variants[0].id, qty: 1 }]), customer(BUYER.id));
+  await t.send(BUYER, '/orders');
+  const texts = t.replies().join('\n');
+  assert.ok(!texts.includes('Чужой Человек'));
+  assert.match(texts, new RegExp(`№${mine.id}`));
+  await t.press(BUYER, `st:${stranger.id}:cancelled`);
+  assert.equal(getOrder(t.ctx.db, stranger.id)!.status, 'new');
+  await t.press(BUYER, `st:${mine.id}:confirmed`);
+  assert.equal(getOrder(t.ctx.db, mine.id)!.status, 'confirmed');
 });
