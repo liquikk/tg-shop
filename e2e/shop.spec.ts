@@ -1,0 +1,171 @@
+import { expect, test, type Page } from '@playwright/test';
+
+// Скрипт Telegram в тестах не нужен (и может быть недоступен) — отдаём пустой
+test.beforeEach(async ({ page }) => {
+  await page.route('https://telegram.org/**', (r) => r.fulfill({ status: 200, contentType: 'text/javascript', body: '' }));
+});
+
+/** Ошибки в консоли браузера — признак поломки, тест должен их ловить */
+function watchErrors(page: Page) {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => {
+    if (m.type() === 'error' && !/status of 4\d\d/.test(m.text())) errors.push(m.text());
+  });
+  return errors;
+}
+
+const mainButton = (page: Page) => page.locator('.main-bar .btn');
+
+async function asRole(page: Page, role: 'Покупатель' | 'Продавец') {
+  await page.goto('/');
+  await page.locator('.demo-switch button', { hasText: role }).click();
+}
+
+test('покупатель: каталог → товар → корзина → заказ с промокодом', async ({ page }) => {
+  const errors = watchErrors(page);
+  await asRole(page, 'Покупатель');
+  await expect(page.locator('.shop-head h1')).toHaveText('Петля и лён');
+
+  // Поиск и переход в карточку
+  await page.getByPlaceholder('Поиск по каталогу').fill('шопер');
+  await expect(page.locator('.card')).toHaveCount(1);
+  await page.locator('.card').first().click();
+  await expect(page.locator('.product-title')).toHaveText('Шопер с вышивкой');
+
+  await mainButton(page).click();
+  await expect(page.locator('.toast', { hasText: 'Добавлено в корзину' })).toBeVisible();
+  await page.goto('/#/cart');
+  await expect(page.locator('.tab-badge')).toHaveText('1');
+  await mainButton(page).click();
+  await expect(page).toHaveURL(/#\/checkout/);
+
+  // Пустой телефон — заказ не уходит, ошибка у поля
+  await page.locator('.checkout input[type=tel]').fill('');
+  await mainButton(page).click();
+  await expect(page.locator('.field.has-error .field-error').first()).toBeVisible();
+
+  await page.locator('.checkout input[autocomplete=name]').fill('Тестовая Покупательница');
+  await page.locator('.checkout input[type=tel]').fill('9021234567');
+
+  // Неверный и верный промокод
+  await page.getByText('У меня есть промокод').click();
+  await page.locator('.input-code').fill('НЕТТАКОГО');
+  await page.getByRole('button', { name: 'Применить' }).click();
+  await expect(page.getByText('Такого промокода нет')).toBeVisible();
+  await page.locator('.input-code').fill('лён10');
+  await page.getByRole('button', { name: 'Применить' }).click();
+  await expect(page.locator('.summary-discount')).toContainText('−180');
+  await expect(mainButton(page)).toContainText('1 620');
+
+  await mainButton(page).click();
+  await expect(page.locator('.done h1')).toContainText('оформлен');
+  const orderNo = (await page.locator('.done h1').innerText()).match(/№(\d+)/)![1];
+
+  await page.getByRole('link', { name: 'Посмотреть заказ' }).click();
+  await expect(page.locator('.summary-discount')).toContainText('ЛЁН10');
+  await expect(page.locator('.timeline li.is-current')).toContainText('Заказ оформлен');
+
+  // Отмена своего заказа
+  page.once('dialog', (d) => d.accept());
+  await page.getByRole('button', { name: 'Отменить заказ' }).click();
+  await expect(page.locator('.timeline-cancelled')).toBeVisible();
+  await page.goto('/#/orders');
+  await expect(page.locator('.order-card', { hasText: `№${orderNo}` })).toContainText('Отменён');
+  expect(errors).toEqual([]);
+});
+
+test('избранное: сердечко в карточке и фильтр в каталоге', async ({ page }) => {
+  await asRole(page, 'Покупатель');
+  await page.locator('.card').nth(1).click();
+  const title = await page.locator('.product-title').innerText();
+  await page.getByRole('button', { name: 'В избранное' }).click();
+  await expect(page.getByRole('button', { name: 'Убрать из избранного' })).toBeVisible();
+  await page.goto('/#/');
+  await page.locator('.chip', { hasText: 'Избранное' }).click();
+  await expect(page.locator('.card')).toHaveCount(1);
+  await expect(page.locator('.card-title')).toHaveText(title);
+  // Избранное переживает перезагрузку
+  await page.reload();
+  await expect(page.locator('.chip', { hasText: 'Избранное' })).toContainText('1');
+});
+
+test('продавец: заказ → подтверждение, заметка, история', async ({ page }) => {
+  const errors = watchErrors(page);
+  await asRole(page, 'Продавец');
+  await expect(page.locator('.admin-head h1')).toBeVisible();
+  await page.locator('.admin-nav a', { hasText: 'Заказы' }).click();
+  await page.locator('.chip', { hasText: 'Новые' }).click();
+  const first = page.locator('.admin-order').first();
+  const no = (await first.locator('b').first().innerText()).replace('№', '');
+  await first.click();
+  await expect(page.locator('.page-header, header').first()).toContainText(`Заказ №${no}`);
+
+  await page.getByRole('button', { name: 'Подтвердить' }).click();
+  await expect(page.locator('.toast', { hasText: 'Статус обновлён' })).toBeVisible();
+  await expect(page.locator('.history')).toContainText('Подтверждён');
+
+  await page.getByPlaceholder(/Видна только вам/).fill('Трек 80081234567890');
+  await page.getByRole('button', { name: 'Сохранить заметку' }).click();
+  await expect(page.locator('.toast', { hasText: 'Заметка сохранена' })).toBeVisible();
+
+  // Поиск по заказам находит заказ по заметке? Нет — по номеру
+  await page.goto('/#/admin/orders');
+  await page.locator('.chip', { hasText: 'Все' }).click();
+  await page.getByPlaceholder('Имя, телефон, № или товар').fill(no);
+  await expect(page.locator('.admin-order')).toHaveCount(1);
+  await expect(page.locator('.admin-order-note')).toContainText('Трек');
+  expect(errors).toEqual([]);
+});
+
+test('продавец: новый промокод сразу работает у покупателя', async ({ page }) => {
+  await asRole(page, 'Продавец');
+  await page.goto('/#/admin/marketing');
+  await page.getByRole('button', { name: 'Новый' }).click();
+  await page.locator('.promo-form .input-code').fill('E2E15');
+  await page.locator('.promo-form input[inputmode=numeric]').first().fill('15');
+  await page.getByRole('button', { name: 'Создать' }).click();
+  await expect(page.locator('.promo-row', { hasText: 'E2E15' })).toContainText('−15%');
+
+  // Демо: настройки магазина только для просмотра
+  await page.goto('/#/admin/settings');
+  await expect(page.getByText('настройки только для просмотра')).toBeVisible();
+  await expect(mainButton(page)).toBeDisabled();
+
+  await asRole(page, 'Покупатель');
+  await page.getByPlaceholder('Поиск по каталогу').fill('шопер');
+  await page.locator('.card').first().click();
+  await mainButton(page).click();
+  await expect(page.locator('.toast', { hasText: 'Добавлено в корзину' })).toBeVisible();
+  await page.goto('/#/checkout');
+  await page.getByText('У меня есть промокод').click();
+  await page.locator('.input-code').fill('e2e15');
+  await page.getByRole('button', { name: 'Применить' }).click();
+  await expect(page.locator('.promo-applied')).toContainText('E2E15');
+});
+
+test('скрытый товар: покупатель не видит, продавец видит предпросмотр', async ({ page }) => {
+  await asRole(page, 'Продавец');
+  await page.goto('/#/admin/products');
+  await page.locator('.admin-product, .admin-products a, .admin-products li').first().click();
+  const id = page.url().match(/products\/(\d+)/)![1];
+  await page.locator('.switch').first().click(); // «Показывать в магазине»
+  await mainButton(page).click();
+  await expect(page.locator('.toast').first()).toBeVisible();
+  await page.goto(`/#/p/${id}`);
+  await expect(page.locator('.preview-banner')).toContainText('скрыт');
+
+  await asRole(page, 'Покупатель');
+  await page.goto(`/#/p/${id}`);
+  await expect(page.getByText('Товар не найден')).toBeVisible();
+});
+
+test('на широком экране демо открывается в рамке телефона', async ({ browser }) => {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await page.route('https://telegram.org/**', (r) => r.fulfill({ status: 200, contentType: 'text/javascript', body: '' }));
+  await page.goto('/');
+  await expect(page.locator('.layout-demo .phone')).toBeVisible();
+  const box = await page.locator('.phone').boundingBox();
+  expect(box!.width).toBeLessThan(500);
+  await page.close();
+});

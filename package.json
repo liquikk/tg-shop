@@ -4,8 +4,13 @@
   "private": true,
   "description": "Магазин в Telegram: мини-приложение с каталогом и корзиной, бот для продавца",
   "type": "module",
-  "workspaces": ["web", "server"],
-  "engines": { "node": ">=22.18" },
+  "workspaces": [
+    "web",
+    "server"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "dev": "node scripts/dev.ts",
     "build": "npm run build -w web",
@@ -13,6 +18,10 @@
     "demo": "DEMO=1 node server/src/index.ts",
     "test": "node --test --disable-warning=ExperimentalWarning server/tests/*.test.ts shared/*.test.ts",
     "typecheck": "tsc -p server && tsc -p web --noEmit",
-    "check": "npm run typecheck && npm test && npm run build"
+    "check": "npm run typecheck && npm test && npm run build",
+    "e2e": "npm run build && playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0"
   }
 }

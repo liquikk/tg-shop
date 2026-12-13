@@ -1,4 +1,7 @@
-# Деплой на Render: New → Blueprint → выбрать этот репозиторий.
+# Деплой демо-витрины на Render: New → Blueprint → выбрать этот репозиторий.
+# Это демо: данные сбрасываются каждые 6 часов, кабинет продавца открыт всем в режиме «песочницы».
+# Для настоящего магазина: DEMO=0, тариф с постоянным диском (disk: mountPath /var/data, DB_PATH=/var/data/shop.db)
+# и ADMIN_IDS или ADMIN_PASSWORD — подробнее в docs/SETUP.md.
 services:
   - type: web
     name: tg-shop-demo
@@ -18,3 +21,5 @@ services:
         sync: false
       - key: ADMIN_PASSWORD
         generateValue: true
+      - key: TRUST_PROXY
+        value: "1"
