@@ -19,6 +19,8 @@ export interface Config {
   webDist: string;
   /** Сколько секунд действительна подпись initData от Telegram */
   initDataMaxAge: number;
+  /** Часовой пояс магазина: «сегодня» в статистике считается по нему */
+  timeZone: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -33,5 +35,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     demo,
     webDist: path.join(ROOT, 'web', 'dist'),
     initDataMaxAge: 24 * 3600,
+    timeZone: validTimeZone(env.SHOP_TZ) ?? 'Europe/Moscow',
   };
+}
+
+function validTimeZone(tz: string | undefined): string | null {
+  if (!tz) return null;
+  try {
+    new Intl.DateTimeFormat('ru-RU', { timeZone: tz });
+    return tz;
+  } catch {
+    console.warn(`Неизвестный часовой пояс SHOP_TZ=${tz}, используется Europe/Moscow`);
+    return null;
+  }
 }

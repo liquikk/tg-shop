@@ -12,3 +12,14 @@ const MAP: Record<string, string> = {
 export function colorHex(name: string): string | null {
   return MAP[name.trim().toLowerCase()] ?? null;
 }
+
+/**
+ * Фото для выбранного варианта: если фото столько же, сколько цветов,
+ * считаем, что они идут в том же порядке (так продавцы обычно и загружают).
+ */
+export function variantImage(p: { images: number[]; variants: { color: string }[] } | null | undefined, color: string | undefined): number | null {
+  if (!p || !p.images.length) return null;
+  const colors = [...new Set(p.variants.map((v) => v.color).filter(Boolean))];
+  const i = color ? colors.indexOf(color) : -1;
+  return p.images.length === colors.length && i >= 0 ? p.images[i] : p.images[0];
+}

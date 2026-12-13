@@ -31,6 +31,8 @@ interface Store {
   shopError: string | null;
   reloadShop: () => Promise<void>;
   me: Me | null;
+  /** Загрузка пользователя завершена (успешно или нет) */
+  meReady: boolean;
   role: 'customer' | 'seller';
   switchRole: (r: 'customer' | 'seller') => void;
   cart: CartItem[];
@@ -70,6 +72,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [shop, setShop] = useState<ShopData | null>(null);
   const [shopError, setShopError] = useState<string | null>(null);
   const [me, setMe] = useState<Me | null>(null);
+  const [meReady, setMeReady] = useState(false);
   const [role, setRole] = useState<'customer' | 'seller'>(getDemoRole());
   const [cart, setCart] = useState<CartItem[]>(loadCart);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -88,6 +91,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setMe(await api<Me>('/api/me'));
     } catch {
       setMe(null);
+    } finally {
+      setMeReady(true);
     }
   }, []);
 
@@ -97,7 +102,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setDemo(cfg.demo && !inTelegram);
       setDemoState(cfg.demo);
       setBotConnected(cfg.botConnected);
-      await Promise.all([reloadShop(), inTelegram || cfg.demo ? loadMe() : Promise.resolve()]);
+      await Promise.all([reloadShop(), inTelegram || cfg.demo ? loadMe() : Promise.resolve(setMeReady(true))]);
     })();
   }, [reloadShop, loadMe]);
 
@@ -147,7 +152,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const cartTotal = lines.reduce((s, l) => s + (l.product ? l.product.price * l.qty : 0), 0);
 
   const value: Store = {
-    demo, botConnected, shop, shopError, reloadShop, me, role, switchRole, cart, lines, cartCount, cartTotal,
+    demo, botConnected, shop, shopError, reloadShop, me, meReady, role, switchRole, cart, lines, cartCount, cartTotal,
     addToCart, setQty, removeFromCart, clearCart, toast, toasts,
   };
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

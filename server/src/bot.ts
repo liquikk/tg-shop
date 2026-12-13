@@ -142,11 +142,13 @@ export function createBot(ctx: Ctx) {
 
   bot.on('message:photo', async (c) => {
     if (!seller(c)) return;
-    const st = getState(db, c.chat.id);
-    if (!st || st.step !== 'photos') {
-      await c.reply('Чтобы добавить товар с этим фото, нажмите /add и пришлите фото ещё раз.');
+    let st = getState(db, c.chat.id);
+    if (st && st.step !== 'photos') {
+      await c.reply('Сейчас я жду текст. Ответьте на вопрос выше или нажмите /cancel.');
       return;
     }
+    // Продавец просто прислал фото — сразу начинаем добавлять товар
+    if (!st) st = { step: 'photos', photos: [] };
     if (st.photos.length >= 8) return;
     // Самое большое фото, но не больше 1280 px — этого хватает для каталога
     const sizes = c.message.photo;
@@ -157,7 +159,10 @@ export function createBot(ctx: Ctx) {
     st.lastGroup = group;
     setState(db, c.chat.id, st);
     if (announce) {
-      await c.reply(group ? 'Фото получены. Можно добавить ещё или нажать «Готово».' : `Фото ${st.photos.length} добавлено.`,
+      const text = st.photos.length === 1 && !group
+        ? 'Добавляем новый товар 📦 Фото получено — пришлите ещё или нажмите «Готово».'
+        : group ? 'Фото получены. Можно добавить ещё или нажать «Готово».' : `Фото ${st.photos.length} добавлено.`;
+      await c.reply(text,
         { reply_markup: new InlineKeyboard().text('Готово ✅', 'add:photos') });
     }
   });

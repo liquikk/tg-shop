@@ -5,6 +5,7 @@ import { formatPhoneInput, validateOrderInput, type FieldErrors } from '../../..
 import { api, ApiError } from '../api.ts';
 import { navigate } from '../router.tsx';
 import { useStore } from '../store.tsx';
+import { variantImage } from '../colors.ts';
 import { inTelegram, tg } from '../tg.ts';
 import { Icon } from '../ui/Icon.tsx';
 import { Empty, Field, Img, MainButton, PageHeader } from '../ui/kit.tsx';
@@ -184,7 +185,7 @@ export function Checkout() {
         <ul className="mini-lines">
           {lines.map((l) => (
             <li key={l.variantId}>
-              <Img id={l.product?.images[0]} alt="" className="mini-thumb" />
+              <Img id={variantImage(l.product, l.variant?.color)} alt="" className="mini-thumb" />
               <span className="mini-title">{l.product?.title}<small>{[l.variant?.size, l.variant?.color].filter(Boolean).join(' · ')}{l.qty > 1 ? ` · ${l.qty} шт.` : ''}</small></span>
               <span>{formatPrice((l.product?.price ?? 0) * l.qty)}</span>
             </li>

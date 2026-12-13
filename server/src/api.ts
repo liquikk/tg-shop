@@ -112,7 +112,7 @@ export function buildApi(ctx: Ctx): Router {
 
   r.get('/api/admin/stats', (req) => {
     admin(req);
-    return { json: getStats(db) };
+    return { json: getStats(db, new Date(), cfg.timeZone) };
   });
 
   r.get('/api/admin/orders', (req) => {

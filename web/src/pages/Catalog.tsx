@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { Product } from '../../../shared/types.ts';
-import { discountPercent } from '../../../shared/money.ts';
+import { discountPercent, plural } from '../../../shared/money.ts';
 import { Link } from '../router.tsx';
 import { useStore } from '../store.tsx';
 import { tg } from '../tg.ts';
@@ -25,7 +25,7 @@ export function ProductCard({ p, index = 0 }: { p: Product; index?: number }) {
       <div className="card-body">
         <Price value={p.price} old={p.oldPrice} />
         <div className="card-title">{p.title}</div>
-        {colors.length > 1 ? <div className="card-meta">{colors.length} цвета</div> : null}
+        {colors.length > 1 ? <div className="card-meta">{colors.length} {plural(colors.length, 'цвет', 'цвета', 'цветов')}</div> : null}
       </div>
     </Link>
   );

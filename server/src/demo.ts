@@ -92,7 +92,7 @@ export function seedDemo(db: DB, now = new Date()): void {
     logoEmoji: '🧶',
     accent: '#c2603f',
     phone: '+7 (900) 000-00-00',
-    telegram: 'petlya_i_len',
+    telegram: '',
     address: 'Иркутск, ул. Примерная, 1 (самовывоз по договорённости)',
     workHours: 'Отвечаем с 10:00 до 20:00',
     freeDeliveryFrom: 7000,

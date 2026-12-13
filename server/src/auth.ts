@@ -57,7 +57,9 @@ export function upsertUser(db: DB, u: TgUser): void {
 
 export function isAdmin(db: DB, cfg: Config, tgId: number): boolean {
   if (cfg.adminIds.includes(tgId)) return true;
-  if (cfg.demo && tgId === DEMO_SELLER.id) return true;
+  // В демо-магазине кабинет продавца открыт всем, чтобы его можно было посмотреть.
+  // Данные сбрасываются по расписанию
+  if (cfg.demo) return tgId !== DEMO_CUSTOMER.id;
   const row = db.prepare('SELECT is_admin FROM users WHERE tg_id = ?').get(tgId) as { is_admin: number } | undefined;
   return !!row?.is_admin;
 }

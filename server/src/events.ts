@@ -24,6 +24,11 @@ export function onOrderCreated({ db, cfg }: Ctx, order: Order): void {
     enqueue(db, adminId, sellerOrderText(order), sellerOrderMarkup(order, url));
   }
   if (order.userId) enqueue(db, order.userId, customerStatusText(order, getSettings(db).name), customerMarkup(order, url));
+  // В демо покупатель видит и то, что получил бы продавец, и может сам двигать статусы
+  if (cfg.demo && order.userId) {
+    enqueue(db, order.userId, `👇 <i>Демо: так этот заказ увидит продавец. Нажмите кнопку — и вам придёт уведомление как покупателю.</i>`);
+    enqueue(db, order.userId, sellerOrderText(order), sellerOrderMarkup(order, url));
+  }
 }
 
 /** by — кто поменял статус: 'seller' или 'customer'. Продавцам при смене из бота сообщение правится на месте. */

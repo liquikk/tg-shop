@@ -12,8 +12,8 @@ const ctx: Ctx = { db, cfg };
 
 if (cfg.demo) {
   resetDemo(db);
-  // Демо сбрасывается раз в сутки, чтобы посетители всегда видели аккуратный магазин
-  setInterval(() => resetDemo(db), 24 * 3600_000).unref();
+  // Демо сбрасывается каждые 6 часов, чтобы посетители всегда видели аккуратный магазин
+  setInterval(() => resetDemo(db), 6 * 3600_000).unref();
 } else {
   seedDefaults(db);
   backupDaily(db, cfg.dbPath);

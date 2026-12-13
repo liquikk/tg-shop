@@ -19,7 +19,7 @@ import { AdminSettings } from './admin/AdminSettings.tsx';
 import { DemoAside, DemoBar } from './DemoBar.tsx';
 
 function Screen({ path }: { path: string }) {
-  const { me } = useStore();
+  const { me, meReady } = useStore();
   let m: Record<string, string> | null;
   if (path === '/') return <Catalog />;
   if ((m = match('/p/:id', path))) return <ProductPage id={Number(m.id)} />;
@@ -30,8 +30,8 @@ function Screen({ path }: { path: string }) {
   if ((m = match('/orders/:id', path))) return <MyOrder id={Number(m.id)} />;
   if (path === '/about') return <About />;
   if (path.startsWith('/admin')) {
-    if (!me) return <Loading />;
-    if (!me.isAdmin) return <Empty icon="store" title="Только для продавца" text="Этот раздел доступен владельцу магазина." />;
+    if (!me && !meReady) return <Loading />;
+    if (!me?.isAdmin) return <Empty icon="store" title="Только для продавца" text="Этот раздел доступен владельцу магазина." />;
     if (path === '/admin') return <AdminHome />;
     if (path === '/admin/orders') return <AdminOrders />;
     if ((m = match('/admin/orders/:id', path))) return <AdminOrder id={Number(m.id)} />;

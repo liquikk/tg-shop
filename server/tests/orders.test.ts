@@ -121,3 +121,18 @@ test('статистика не учитывает отменённые зака
   assert.equal(st.byDay[13].revenue, 1800);
   assert.equal(st.topProducts[0].title, 'Носки');
 });
+
+test('«сегодня» в статистике считается по часовому поясу магазина', async () => {
+  const { tzOffsetMinutes } = await import('../src/orders.ts');
+  assert.equal(tzOffsetMinutes('Asia/Irkutsk', new Date('2026-06-01T12:00:00Z')), 480);
+  assert.equal(tzOffsetMinutes('Europe/Moscow', new Date('2026-06-01T12:00:00Z')), 180);
+  const ctx = makeCtx();
+  const { socks } = seedShop(ctx);
+  const o = createOrder(ctx.db, orderBody([{ variantId: socks.variants[0].id, qty: 1 }]), me);
+  // Заказ в 23:30 UTC 31 мая — это уже 1 июня по Иркутску
+  ctx.db.prepare("UPDATE orders SET created_at = '2026-05-31T23:30:00Z' WHERE id = ?").run(o.id);
+  const now = new Date('2026-06-01T03:00:00Z');
+  assert.equal(getStats(ctx.db, now, 'Asia/Irkutsk').today.orders, 1);
+  assert.equal(getStats(ctx.db, now, 'Asia/Irkutsk').byDay[13].date, '2026-06-01');
+  assert.equal(getStats(ctx.db, now, 'UTC').today.orders, 0);
+});

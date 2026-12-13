@@ -1,6 +1,7 @@
 import { deliveryPrice, formatPrice, plural } from '../../../shared/money.ts';
 import { Link, navigate } from '../router.tsx';
 import { useStore } from '../store.tsx';
+import { variantImage } from '../colors.ts';
 import { tg } from '../tg.ts';
 import { Icon } from '../ui/Icon.tsx';
 import { Empty, Img, MainButton, PageHeader, Stepper } from '../ui/kit.tsx';
@@ -50,7 +51,7 @@ export function CartPage() {
         {lines.map((l) => (
           <li key={l.variantId} className={`cart-line ${l.problem ? 'has-problem' : ''}`}>
             <Link to={`/p/${l.productId}`} className="cart-thumb">
-              <Img id={l.product?.images[0]} alt={l.product?.title ?? ''} />
+              <Img id={variantImage(l.product, l.variant?.color)} alt={l.product?.title ?? ''} />
             </Link>
             <div className="cart-info">
               <div className="cart-title">{l.product?.title ?? 'Товар недоступен'}</div>

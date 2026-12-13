@@ -15,8 +15,8 @@ interface OrderRow {
 function hydrate(db: DB, rows: OrderRow[]): Order[] {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
-  const items = db.prepare(`SELECT oi.*, (SELECT id FROM images WHERE product_id = oi.product_id ORDER BY sort, id LIMIT 1) AS image_id
-    FROM order_items oi WHERE order_id IN (${ids.map(() => '?').join(',')}) ORDER BY id`).all(...ids) as any[];
+  const items = db.prepare(`SELECT oi.* FROM order_items oi WHERE order_id IN (${ids.map(() => '?').join(',')}) ORDER BY id`).all(...ids) as any[];
+  const imageFor = itemImageResolver(db, [...new Set(items.map((i) => i.product_id).filter(Boolean))]);
   return rows.map((r) => ({
     id: r.id,
     userId: r.user_id,
@@ -36,9 +36,25 @@ function hydrate(db: DB, rows: OrderRow[]): Order[] {
     updatedAt: r.updated_at,
     items: items.filter((i) => i.order_id === r.id).map((i): OrderItem => ({
       productId: i.product_id, variantId: i.variant_id, title: i.title, size: i.size, color: i.color,
-      price: i.price, qty: i.qty, imageId: i.image_id ?? null,
+      price: i.price, qty: i.qty, imageId: imageFor(i.product_id, i.color),
     })),
   }));
+}
+
+/** Фото позиции заказа: того же цвета, если фото загружены по цветам (как в карточке товара). */
+function itemImageResolver(db: DB, productIds: number[]) {
+  if (!productIds.length) return () => null;
+  const marks = productIds.map(() => '?').join(',');
+  const images = db.prepare(`SELECT id, product_id FROM images WHERE product_id IN (${marks}) ORDER BY sort, id`).all(...productIds) as { id: number; product_id: number }[];
+  const variants = db.prepare(`SELECT product_id, color FROM variants WHERE deleted = 0 AND product_id IN (${marks}) ORDER BY sort, id`).all(...productIds) as { product_id: number; color: string }[];
+  return (productId: number | null, color: string): number | null => {
+    if (!productId) return null;
+    const imgs = images.filter((i) => i.product_id === productId).map((i) => i.id);
+    if (!imgs.length) return null;
+    const colors = [...new Set(variants.filter((v) => v.product_id === productId).map((v) => v.color).filter(Boolean))];
+    const idx = colors.indexOf(color);
+    return imgs.length === colors.length && idx >= 0 ? imgs[idx] : imgs[0];
+  };
 }
 
 export function getOrder(db: DB, id: number): Order | null {
@@ -145,20 +161,36 @@ export function setOrderStatus(db: DB, id: number, status: OrderStatus, opts: { 
   });
 }
 
-export function getStats(db: DB, now = new Date()): Stats {
-  const day = (offset: number) => {
-    const d = new Date(now);
-    d.setUTCHours(0, 0, 0, 0);
-    d.setUTCDate(d.getUTCDate() - offset);
-    return d.toISOString().replace(/\.\d{3}Z$/, 'Z');
+/** Смещение часового пояса от UTC в минутах на момент date (Иркутск → 480). */
+export function tzOffsetMinutes(timeZone: string, date: Date): number {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
+  }).formatToParts(date).map((p) => [p.type, p.value]));
+  const local = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute);
+  return Math.round((local - Math.floor(date.getTime() / 60000) * 60000) / 60000);
+}
+
+export function getStats(db: DB, now = new Date(), timeZone = 'Europe/Moscow'): Stats {
+  const offset = tzOffsetMinutes(timeZone, now);
+  // Начало дня (offset дней назад) по времени магазина, в UTC
+  const day = (daysAgo: number) => {
+    const local = new Date(now.getTime() + offset * 60000);
+    local.setUTCHours(0, 0, 0, 0);
+    local.setUTCDate(local.getUTCDate() - daysAgo);
+    return new Date(local.getTime() - offset * 60000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+  };
+  const localDate = (daysAgo: number) => {
+    const local = new Date(now.getTime() + offset * 60000);
+    local.setUTCDate(local.getUTCDate() - daysAgo);
+    return local.toISOString().slice(0, 10);
   };
   const agg = (since: string) => db.prepare(`SELECT COUNT(*) AS orders, COALESCE(SUM(total), 0) AS revenue FROM orders
     WHERE status != 'cancelled' AND created_at >= ?`).get(since) as { orders: number; revenue: number };
   const month = agg(day(29));
-  const byDayRows = db.prepare(`SELECT substr(created_at, 1, 10) AS date, COUNT(*) AS orders, SUM(total) AS revenue FROM orders
-    WHERE status != 'cancelled' AND created_at >= ? GROUP BY date`).all(day(13)) as { date: string; orders: number; revenue: number }[];
+  const byDayRows = db.prepare(`SELECT date(created_at, ? || ' minutes') AS date, COUNT(*) AS orders, SUM(total) AS revenue FROM orders
+    WHERE status != 'cancelled' AND created_at >= ? GROUP BY date`).all(String(offset >= 0 ? `+${offset}` : offset), day(13)) as { date: string; orders: number; revenue: number }[];
   const byDay = Array.from({ length: 14 }, (_, i) => {
-    const date = day(13 - i).slice(0, 10);
+    const date = localDate(13 - i);
     const r = byDayRows.find((x) => x.date === date);
     return { date, orders: r?.orders ?? 0, revenue: r?.revenue ?? 0 };
   });

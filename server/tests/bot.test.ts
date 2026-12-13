@@ -1,0 +1,94 @@
+// Сценарии бота без сети: запросы к Telegram API перехватываются и записываются.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createBot } from '../src/bot.ts';
+import { createOrder, getOrder } from '../src/orders.ts';
+import { listProducts } from '../src/shop.ts';
+import { makeCtx, orderBody, seedShop } from './helpers.ts';
+
+const SELLER = { id: 1, is_bot: false, first_name: 'Мария' };
+const BUYER = { id: 42, is_bot: false, first_name: 'Анна' };
+
+async function setup(overrides = {}) {
+  const ctx = makeCtx({ adminIds: [SELLER.id], publicUrl: 'https://shop.example', ...overrides });
+  const seeded = seedShop(ctx);
+  const bot = createBot(ctx);
+  const calls: { method: string; payload: any }[] = [];
+  bot.api.config.use(async (_prev, method, payload) => {
+    calls.push({ method, payload });
+    const result = method === 'getMe'
+      ? { id: 999, is_bot: true, first_name: 'Shop', username: 'shop_bot', can_join_groups: false, can_read_all_group_messages: false, supports_inline_queries: false }
+      : method === 'sendMessage' ? { message_id: calls.length, date: 0, chat: { id: (payload as any).chat_id, type: 'private' } } : true;
+    return { ok: true, result } as any;
+  });
+  await bot.init();
+  let updateId = 0;
+  const chat = (from: typeof SELLER) => ({ id: from.id, type: 'private' as const, first_name: from.first_name });
+  const send = (from: typeof SELLER, text: string) => {
+    const entities = text.startsWith('/') ? [{ type: 'bot_command' as const, offset: 0, length: text.split(' ')[0].length }] : undefined;
+    return bot.handleUpdate({ update_id: ++updateId, message: { message_id: updateId, date: 0, chat: chat(from), from, text, entities } });
+  };
+  const press = (from: typeof SELLER, data: string) =>
+    bot.handleUpdate({ update_id: ++updateId, callback_query: { id: String(updateId), from, chat_instance: 'x', data, message: { message_id: 1, date: 0, chat: chat(from), text: '...' } as any } });
+  const replies = () => calls.filter((c) => c.method === 'sendMessage').map((c) => c.payload.text as string);
+  return { ctx, ...seeded, bot, calls, send, press, replies };
+}
+
+test('продавец добавляет товар из чата по шагам', async () => {
+  const t = await setup();
+  await t.send(SELLER, '/add');
+  await t.press(SELLER, 'add:nophotos');
+  await t.send(SELLER, 'Шапка с ушками');
+  await t.send(SELLER, 'дорого');
+  assert.match(t.replies().at(-1)!, /Не понял цену/);
+  await t.send(SELLER, '2 490 ₽');
+  await t.send(SELLER, 'S, M');
+  const cats = t.calls.at(-1)!.payload.reply_markup.inline_keyboard.flat().map((b: any) => b.callback_data);
+  assert.ok(cats.includes('add:cat:0'));
+  await t.press(SELLER, cats[0]);
+  const created = listProducts(t.ctx.db).find((p) => p.title === 'Шапка с ушками');
+  assert.ok(created, 'товар создан');
+  assert.equal(created.price, 2490);
+  assert.deepEqual(created.variants.map((v) => v.size), ['S', 'M']);
+  assert.match(t.replies().at(-1)!, /Товар добавлен/);
+});
+
+test('покупатель не может добавлять товары и менять статусы', async () => {
+  const t = await setup();
+  await t.send(BUYER, '/add');
+  await t.send(BUYER, 'Шапка');
+  assert.equal(listProducts(t.ctx.db).length, 2);
+  const o = createOrder(t.ctx.db, orderBody([{ variantId: t.socks.variants[0].id, qty: 1 }]), null);
+  await t.press(BUYER, `st:${o.id}:confirmed`);
+  assert.equal(getOrder(t.ctx.db, o.id)!.status, 'new');
+});
+
+test('кнопка статуса в уведомлении меняет заказ и сообщает покупателю', async () => {
+  const t = await setup();
+  const me = { id: BUYER.id, firstName: 'Анна', lastName: '', username: null, isAdmin: false, demo: false };
+  const o = createOrder(t.ctx.db, orderBody([{ variantId: t.socks.variants[0].id, qty: 1 }]), me);
+  await t.press(SELLER, `st:${o.id}:confirmed`);
+  assert.equal(getOrder(t.ctx.db, o.id)!.status, 'confirmed');
+  const edit = t.calls.find((c) => c.method === 'editMessageText');
+  assert.match(edit!.payload.text, /Подтверждён/);
+  const queued = t.ctx.db.prepare('SELECT chat_id, text FROM outbox').all() as any[];
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].chat_id, BUYER.id);
+  assert.match(queued[0].text, /подтверждён/);
+  // Повторное нажатие на устаревшую кнопку не ломает заказ
+  await t.press(SELLER, `st:${o.id}:confirmed`);
+  await t.press(SELLER, `st:${o.id}:new`);
+  assert.equal(getOrder(t.ctx.db, o.id)!.status, 'confirmed');
+  assert.ok(t.calls.some((c) => c.method === 'answerCallbackQuery' && c.payload.show_alert));
+});
+
+test('вход продавца по паролю', async () => {
+  const t = await setup({ adminIds: [] });
+  await t.send(BUYER, '/admin неверный');
+  assert.match(t.replies().at(-1)!, /Неверный пароль/);
+  await t.send(BUYER, '/admin secret');
+  assert.match(t.replies().at(-1)!, /Теперь вы продавец/);
+  assert.ok(t.calls.some((c) => c.method === 'deleteMessage'), 'сообщение с паролем удаляется');
+  await t.send(BUYER, '/add');
+  assert.match(t.replies().at(-1)!, /Пришлите 1–8 фото/);
+});
