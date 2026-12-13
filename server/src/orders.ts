@@ -9,6 +9,8 @@ import { scopeSql } from './access.ts';
 import { getSettings } from './shop.ts';
 
 export const MAX_OPEN_ORDERS = 3;
+/** Меньше этой суммы платёжные системы счёт не принимают */
+export const MIN_ONLINE_PAYMENT = 100;
 /** Не больше стольких единиц товара в одном заказе */
 export const MAX_ORDER_UNITS = 50;
 
@@ -150,6 +152,9 @@ export function createOrder(db: DB, input: Partial<OrderInput>, user: Me | null,
     // Промокод проверяется внутри транзакции: лимит использований не превысить одновременными заказами
     const promo = v.promoCode ? resolvePromo(db, v.promoCode, { itemsTotal, userId: user?.id }) : null;
     const t = orderTotals(itemsTotal, promo ? toPublic(promo) : null, delivery, settings);
+    if (v.payment === ONLINE_PAYMENT && t.total < MIN_ONLINE_PAYMENT) {
+      throw new AppError(400, `Картой можно оплатить заказ от ${formatPrice(MIN_ONLINE_PAYMENT)} — выберите другой способ`, 'payment');
+    }
     const now = nowIso();
     const r = db.prepare(`INSERT INTO orders (user_id, username, customer_name, phone, delivery_id, delivery_title, delivery_price,
       address, comment, payment, items_total, discount, promo_code, total, status, created_at, updated_at)

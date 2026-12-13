@@ -93,3 +93,12 @@ test('промокод: проверка в корзине и управлени
     await s.close();
   }
 });
+
+test('оплата картой: заказ меньше минимальной суммы платёжки не принимается', () => {
+  const ctx = makeCtx();
+  const { socks } = seedShop(ctx);
+  savePromo(ctx.db, null, { code: 'FREE', kind: 'fixed', value: 900 });
+  const body = orderBody([{ variantId: socks.variants[0].id, qty: 1 }], { promoCode: 'FREE', payment: 'Картой онлайн' });
+  assert.throws(() => createOrder(ctx.db, body, customer(1), { onlinePayment: true }), /от 100/);
+  assert.equal(createOrder(ctx.db, { ...body, payment: 'Перевод по номеру телефона' }, customer(1), { onlinePayment: true }).total, 0);
+});
