@@ -41,11 +41,14 @@ export function sendBroadcast(ctx: Ctx, me: Pick<Me, 'id'>, input: { text?: unkn
     : null;
   const message = `<b>${esc(getSettings(db).name)}</b>\n\n${esc(text)}`;
   for (const id of recipients) enqueue(db, id, message, markup);
-  db.prepare('INSERT INTO broadcasts (text, recipients) VALUES (?, ?)').run(text, recipients.length);
+  db.prepare('INSERT INTO broadcasts (text, recipients, created_by) VALUES (?, ?, ?)').run(text, recipients.length, me.id);
   return { recipients: recipients.length };
 }
 
 export function broadcastInfo(db: DB, cfg: Ctx['cfg'], me: Pick<Me, 'id'>) {
-  const last = db.prepare('SELECT text, recipients, created_at AS createdAt FROM broadcasts ORDER BY id DESC LIMIT 5').all();
+  // В демо — только свои рассылки: тексты других посетителей не показываем
+  const last = cfg.demo
+    ? db.prepare('SELECT text, recipients, created_at AS createdAt FROM broadcasts WHERE created_by = ? ORDER BY id DESC LIMIT 5').all(me.id)
+    : db.prepare('SELECT text, recipients, created_at AS createdAt FROM broadcasts ORDER BY id DESC LIMIT 5').all();
   return { recipients: broadcastRecipients(db, cfg, me).length, history: last, demo: cfg.demo };
 }

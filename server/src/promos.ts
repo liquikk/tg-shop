@@ -3,6 +3,7 @@ import type { PromoCode, PromoPublic } from '../../shared/types.ts';
 import { formatPrice } from '../../shared/money.ts';
 import { normalizePromo } from '../../shared/validate.ts';
 import { AppError, type DB } from './db.ts';
+import { tzOffsetMinutes } from './orders.ts';
 
 interface PromoRow {
   id: number; code: string; kind: 'percent' | 'fixed'; value: number; min_total: number; max_uses: number | null;
@@ -24,7 +25,8 @@ export function listPromos(db: DB): PromoCode[] {
   return (db.prepare('SELECT * FROM promo_codes ORDER BY active DESC, id DESC').all() as unknown as PromoRow[]).map(toPromo);
 }
 
-export function savePromo(db: DB, id: number | null, input: any): PromoCode {
+/** timeZone — часовой пояс магазина: дата «до 31.12» значит до конца этого дня по времени магазина */
+export function savePromo(db: DB, id: number | null, input: any, opts: { timeZone?: string; createdBy?: number | null } = {}): PromoCode {
   const code = normalizePromo(input?.code);
   if (!code) throw new AppError(400, 'Код — от 2 до 30 букв или цифр, без пробелов', 'code');
   const kind = input?.kind === 'fixed' ? 'fixed' : 'percent';
@@ -41,15 +43,23 @@ export function savePromo(db: DB, id: number | null, input: any): PromoCode {
   }
   let expiresAt: string | null = null;
   if (input?.expiresAt) {
-    const d = new Date(String(input.expiresAt));
+    const raw = String(input.expiresAt);
+    const day = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+    let d: Date;
+    if (day) {
+      const endUtc = Date.UTC(+day[1], +day[2] - 1, +day[3], 23, 59, 59);
+      d = new Date(endUtc - tzOffsetMinutes(opts.timeZone ?? 'Europe/Moscow', new Date(endUtc)) * 60_000);
+    } else {
+      d = new Date(raw);
+    }
     if (Number.isNaN(d.getTime())) throw new AppError(400, 'Неверная дата', 'expiresAt');
     expiresAt = d.toISOString().replace(/\.\d{3}Z$/, 'Z');
   }
   const args = [code, kind, value, minTotal, maxUses, input?.oncePerUser ? 1 : 0, expiresAt, input?.active === false ? 0 : 1];
   try {
     if (id === null) {
-      const r = db.prepare(`INSERT INTO promo_codes (code, kind, value, min_total, max_uses, once_per_user, expires_at, active)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(...args);
+      const r = db.prepare(`INSERT INTO promo_codes (code, kind, value, min_total, max_uses, once_per_user, expires_at, active, created_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...args, opts.createdBy ?? null);
       id = Number(r.lastInsertRowid);
     } else {
       const r = db.prepare(`UPDATE promo_codes SET code = ?, kind = ?, value = ?, min_total = ?, max_uses = ?, once_per_user = ?,
@@ -64,7 +74,7 @@ export function savePromo(db: DB, id: number | null, input: any): PromoCode {
 }
 
 export function deletePromo(db: DB, id: number): void {
-  // Заказы хранят код текстом, поэтому удаление промокода историю не ломает
+  // Заказы хранят код текстом, поэтому удаление промокода историю не ломает (promo_id просто никуда не ведёт)
   if (!db.prepare('DELETE FROM promo_codes WHERE id = ?').run(id).changes) throw new AppError(404, 'Промокод не найден');
 }
 
@@ -81,8 +91,8 @@ export function resolvePromo(db: DB, rawCode: string, opts: { itemsTotal?: numbe
   if (p.expiresAt && p.expiresAt < now) throw new AppError(400, 'Срок действия промокода закончился', 'promoCode');
   if (p.maxUses !== null && p.used >= p.maxUses) throw new AppError(400, 'Промокод больше не действует', 'promoCode');
   if (p.oncePerUser && opts.userId) {
-    const usedBefore = db.prepare("SELECT 1 FROM orders WHERE user_id = ? AND promo_code = ? COLLATE NOCASE AND status != 'cancelled' LIMIT 1")
-      .get(opts.userId, p.code);
+    const usedBefore = db.prepare("SELECT 1 FROM orders WHERE user_id = ? AND promo_id = ? AND status != 'cancelled' LIMIT 1")
+      .get(opts.userId, p.id);
     if (usedBefore) throw new AppError(400, 'Вы уже использовали этот промокод', 'promoCode');
   }
   if (opts.itemsTotal !== undefined && opts.itemsTotal < p.minTotal) {
@@ -92,7 +102,27 @@ export function resolvePromo(db: DB, rawCode: string, opts: { itemsTotal?: numbe
 }
 
 /** +1 / −1 к счётчику использований (отмена заказа возвращает использование). */
-export function bumpPromoUse(db: DB, code: string | null, delta: 1 | -1): void {
-  if (!code) return;
-  db.prepare('UPDATE promo_codes SET used = MAX(0, used + ?) WHERE code = ?').run(delta, code);
+export function bumpPromoUse(db: DB, promoId: number | null, delta: 1 | -1): void {
+  if (!promoId) return;
+  db.prepare('UPDATE promo_codes SET used = MAX(0, used + ?) WHERE id = ?').run(delta, promoId);
+}
+
+/**
+ * Можно ли вернуть в работу отменённый заказ с промокодом: лимит и «один раз на покупателя»
+ * могли исчерпаться, пока заказ был отменён. Срок не проверяем — заказ оформлен, пока код действовал.
+ */
+export function assertPromoRestorable(db: DB, orderId: number): void {
+  const o = db.prepare('SELECT promo_id, user_id FROM orders WHERE id = ?').get(orderId) as { promo_id: number | null; user_id: number | null } | undefined;
+  if (!o?.promo_id) return;
+  const row = db.prepare('SELECT * FROM promo_codes WHERE id = ?').get(o.promo_id) as PromoRow | undefined;
+  if (!row) return;
+  const p = toPromo(row);
+  if (p.maxUses !== null && p.used >= p.maxUses) {
+    throw new AppError(409, `Промокод ${p.code} уже израсходован — вернуть заказ со скидкой нельзя. Оформите новый заказ`);
+  }
+  if (p.oncePerUser && o.user_id) {
+    const other = db.prepare("SELECT id FROM orders WHERE user_id = ? AND promo_id = ? AND status != 'cancelled' AND id != ? LIMIT 1")
+      .get(o.user_id, p.id, orderId) as { id: number } | undefined;
+    if (other) throw new AppError(409, `Покупатель уже использовал промокод ${p.code} в заказе №${other.id} — вернуть этот заказ нельзя`);
+  }
 }

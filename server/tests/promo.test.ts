@@ -102,3 +102,46 @@ test('оплата картой: заказ меньше минимальной 
   assert.throws(() => createOrder(ctx.db, body, customer(1), { onlinePayment: true }), /от 100/);
   assert.equal(createOrder(ctx.db, { ...body, payment: 'Перевод по номеру телефона' }, customer(1), { onlinePayment: true }).total, 0);
 });
+
+test('промокод: восстановление отменённого заказа не обходит лимиты', () => {
+  const ctx = makeCtx();
+  const { socks } = seedShop(ctx);
+  const item = [{ variantId: socks.variants[0].id, qty: 1 }];
+  savePromo(ctx.db, null, { code: 'ONE', kind: 'fixed', value: 100, maxUses: 1 });
+  const a = createOrder(ctx.db, orderBody(item, { promoCode: 'ONE' }), customer(1));
+  setOrderStatus(ctx.db, a.id, 'cancelled');
+  createOrder(ctx.db, orderBody(item, { promoCode: 'ONE' }), customer(2));
+  assert.throws(() => setOrderStatus(ctx.db, a.id, 'new'), /израсходован/);
+  assert.equal(listPromos(ctx.db)[0].used, 1);
+
+  savePromo(ctx.db, null, { code: 'ONCE', kind: 'fixed', value: 100, oncePerUser: true });
+  const b = createOrder(ctx.db, orderBody(item, { promoCode: 'ONCE' }), customer(3));
+  setOrderStatus(ctx.db, b.id, 'cancelled');
+  const c = createOrder(ctx.db, orderBody(item, { promoCode: 'ONCE' }), customer(3));
+  assert.throws(() => setOrderStatus(ctx.db, b.id, 'new'), new RegExp(`№${c.id}`));
+});
+
+test('промокод: переименование не сбивает счётчик использований', () => {
+  const ctx = makeCtx();
+  const { socks } = seedShop(ctx);
+  const item = [{ variantId: socks.variants[0].id, qty: 1 }];
+  const p = savePromo(ctx.db, null, { code: 'OLD', kind: 'fixed', value: 100 });
+  const o = createOrder(ctx.db, orderBody(item, { promoCode: 'OLD' }), customer(1));
+  savePromo(ctx.db, p.id, { ...p, code: 'NEW' });
+  const other = savePromo(ctx.db, null, { code: 'OLD', kind: 'fixed', value: 100, oncePerUser: true });
+  setOrderStatus(ctx.db, o.id, 'cancelled');
+  const byCode = Object.fromEntries(listPromos(ctx.db).map((x) => [x.code, x.used]));
+  assert.deepEqual(byCode, { NEW: 0, OLD: 0 });
+  // Старый заказ не считается использованием нового промокода с тем же кодом
+  setOrderStatus(ctx.db, o.id, 'new');
+  createOrder(ctx.db, orderBody(item, { promoCode: 'OLD' }), customer(1));
+  assert.equal(listPromos(ctx.db).find((x) => x.id === other.id)!.used, 1);
+});
+
+test('промокод: «действует до» — конец дня по времени магазина', () => {
+  const { db } = makeCtx();
+  const msk = savePromo(db, null, { code: 'MSK', kind: 'fixed', value: 1, expiresAt: '2026-12-31' }, { timeZone: 'Europe/Moscow' });
+  assert.equal(msk.expiresAt, '2026-12-31T20:59:59Z');
+  const irk = savePromo(db, null, { code: 'IRK', kind: 'fixed', value: 1, expiresAt: '2026-12-31' }, { timeZone: 'Asia/Irkutsk' });
+  assert.equal(irk.expiresAt, '2026-12-31T15:59:59Z');
+});

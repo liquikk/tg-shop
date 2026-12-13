@@ -165,3 +165,27 @@ test('демо-бот: посетитель — продавец в песочн
   await t.press(BUYER, `st:${mine.id}:confirmed`);
   assert.equal(getOrder(t.ctx.db, mine.id)!.status, 'confirmed');
 });
+
+test('оплата за отменённый заказ и повторная оплата: продавец получает просьбу вернуть деньги', async () => {
+  const t = await setup();
+  const o = createOrder(t.ctx.db, orderBody([{ variantId: t.socks.variants[0].id, qty: 1 }], { payment: ONLINE_PAYMENT }), customer(BUYER.id), { onlinePayment: true });
+  const pay = (charge: string) => t.bot.handleUpdate({
+    update_id: Math.floor(Math.random() * 1e6),
+    message: {
+      message_id: 5, date: 0, chat: { id: BUYER.id, type: 'private', first_name: 'Анна' }, from: BUYER,
+      successful_payment: { currency: 'RUB', total_amount: o.total * 100, invoice_payload: `order:${o.id}`, telegram_payment_charge_id: charge, provider_payment_charge_id: 'p' },
+    },
+  });
+  // Покупатель отменил заказ, пока форма оплаты была открыта
+  setOrderStatus(t.ctx.db, o.id, 'cancelled', { byCustomer: BUYER.id });
+  await pay('ch1');
+  await pay('ch1'); // то же уведомление ещё раз — без последствий
+  await pay('ch2'); // вторая оплата
+  const seller = (t.ctx.db.prepare('SELECT text FROM outbox WHERE chat_id = ?').all(SELLER.id) as any[]).map((r) => r.text).join('\n');
+  assert.match(seller, /оплачен, но заказ был отменён[\s\S]*ch1/);
+  assert.match(seller, /оплачен повторно[\s\S]*ch2/);
+  const after = getOrder(t.ctx.db, o.id)!;
+  assert.ok(after.paidAt);
+  assert.equal(after.events.filter((e) => e.kind === 'paid').length, 2);
+  assert.equal((t.ctx.db.prepare('SELECT payment_charge_id AS c FROM orders WHERE id = ?').get(o.id) as any).c, 'ch1,ch2');
+});

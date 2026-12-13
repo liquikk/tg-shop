@@ -4,7 +4,7 @@ import { ONLINE_PAYMENT, ORDER_STATUSES, STATUS_FLOW } from '../../shared/types.
 import { formatPrice, orderTotals } from '../../shared/money.ts';
 import { validateOrderInput } from '../../shared/validate.ts';
 import { AppError, nowIso, tx, type DB } from './db.ts';
-import { bumpPromoUse, resolvePromo, toPublic } from './promos.ts';
+import { assertPromoRestorable, bumpPromoUse, resolvePromo, toPublic } from './promos.ts';
 import { scopeSql } from './access.ts';
 import { getSettings } from './shop.ts';
 
@@ -157,12 +157,12 @@ export function createOrder(db: DB, input: Partial<OrderInput>, user: Me | null,
     }
     const now = nowIso();
     const r = db.prepare(`INSERT INTO orders (user_id, username, customer_name, phone, delivery_id, delivery_title, delivery_price,
-      address, comment, payment, items_total, discount, promo_code, total, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`)
+      address, comment, payment, items_total, discount, promo_code, promo_id, total, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)`)
       .run(user?.id ?? null, user?.username ?? null, v.name, v.phone, delivery.id, delivery.title, t.delivery,
-        v.address, v.comment, v.payment, itemsTotal, t.discount, promo?.code ?? null, t.total, now, now);
+        v.address, v.comment, v.payment, itemsTotal, t.discount, promo?.code ?? null, promo?.id ?? null, t.total, now, now);
     const orderId = Number(r.lastInsertRowid);
-    bumpPromoUse(db, promo?.code ?? null, 1);
+    bumpPromoUse(db, promo?.id ?? null, 1);
     addEvent(db, orderId, 'new', 'customer');
     for (const l of lines) {
       db.prepare('INSERT INTO order_items (order_id, product_id, variant_id, title, size, color, price, qty) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
@@ -193,21 +193,26 @@ export function setOrderStatus(db: DB, id: number, status: OrderStatus, opts: { 
       for (const it of order.items) {
         if (it.variantId) db.prepare('UPDATE variants SET stock = stock + ? WHERE id = ? AND stock IS NOT NULL').run(it.qty, it.variantId);
       }
-      bumpPromoUse(db, order.promoCode, -1);
+      bumpPromoUse(db, promoIdOf(db, id), -1);
     }
     if (order.status === 'cancelled') {
+      assertPromoRestorable(db, id);
       for (const it of order.items) {
         if (!it.variantId) continue;
         const v = db.prepare('SELECT stock FROM variants WHERE id = ?').get(it.variantId) as { stock: number | null } | undefined;
         if (v && v.stock !== null && v.stock < it.qty) throw new AppError(409, `Не хватает товара «${it.title}», чтобы вернуть заказ`);
         db.prepare('UPDATE variants SET stock = stock - ? WHERE id = ? AND stock IS NOT NULL').run(it.qty, it.variantId);
       }
-      bumpPromoUse(db, order.promoCode, 1);
+      bumpPromoUse(db, promoIdOf(db, id), 1);
     }
     db.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?').run(status, nowIso(), id);
     addEvent(db, id, status, opts.byCustomer !== undefined ? 'customer' : 'seller');
     return { order: getOrder(db, id)!, prev: order.status };
   });
+}
+
+function promoIdOf(db: DB, orderId: number): number | null {
+  return (db.prepare('SELECT promo_id FROM orders WHERE id = ?').get(orderId) as { promo_id: number | null } | undefined)?.promo_id ?? null;
 }
 
 /** Смещение часового пояса от UTC в минутах на момент date (Иркутск → 480). */
@@ -239,18 +244,40 @@ export function paymentProblem(db: DB, orderId: number, amountKopecks: number, c
   return null;
 }
 
-/** Отмечает оплату. Повторное уведомление об оплате не меняет заказ (возвращает null). */
-export function markPaid(db: DB, orderId: number, chargeId: string): Order | null {
+export type PaidResult =
+  | { kind: 'paid'; order: Order }
+  /** Деньги пришли за заказ, отменённый между проверкой и списанием, — нужен возврат */
+  | { kind: 'cancelled'; order: Order }
+  /** Вторая оплата того же заказа (например, две формы оплаты открыты одновременно) — нужен возврат */
+  | { kind: 'duplicate'; order: Order }
+  /** Telegram прислал то же уведомление ещё раз — ничего не делаем */
+  | { kind: 'repeat' }
+  | { kind: 'unknown' };
+
+/** Отмечает оплату. Каждый настоящий платёж фиксируется, даже если заказ уже оплачен или отменён. */
+export function markPaid(db: DB, orderId: number, chargeId: string): PaidResult {
   return tx(db, () => {
-    const r = db.prepare('UPDATE orders SET paid_at = ?, payment_charge_id = ?, updated_at = ? WHERE id = ? AND paid_at IS NULL')
-      .run(nowIso(), chargeId, nowIso(), orderId);
-    if (!r.changes) return null;
+    const row = db.prepare('SELECT paid_at, payment_charge_id, status FROM orders WHERE id = ?').get(orderId) as
+      { paid_at: string | null; payment_charge_id: string | null; status: OrderStatus } | undefined;
+    if (!row) return { kind: 'unknown' };
+    const charges = (row.payment_charge_id ?? '').split(',').filter(Boolean);
+    if (charges.includes(chargeId)) return { kind: 'repeat' };
+    const now = nowIso();
+    db.prepare('UPDATE orders SET paid_at = COALESCE(paid_at, ?), payment_charge_id = ?, updated_at = ? WHERE id = ?')
+      .run(now, [...charges, chargeId].join(','), now, orderId);
     addEvent(db, orderId, 'paid', 'customer');
-    return getOrder(db, orderId);
+    const order = getOrder(db, orderId)!;
+    if (row.paid_at) return { kind: 'duplicate', order };
+    if (row.status === 'cancelled') return { kind: 'cancelled', order };
+    return { kind: 'paid', order };
   });
 }
 
-export function getStats(db: DB, now = new Date(), timeZone = 'Europe/Moscow'): Stats {
+/** visibleTo — в демо считаем только демо-заказы и свои (см. access.ts) */
+export function getStats(db: DB, now = new Date(), timeZone = 'Europe/Moscow', visibleTo?: number): Stats {
+  const sc = scopeSql(visibleTo);
+  const and = sc.sql ? ` AND ${sc.sql.replace(/user_id/g, 'o.user_id')}` : '';
+  const sa = sc.args;
   const offset = tzOffsetMinutes(timeZone, now);
   // Начало дня (offset дней назад) по времени магазина, в UTC
   const day = (daysAgo: number) => {
@@ -264,20 +291,20 @@ export function getStats(db: DB, now = new Date(), timeZone = 'Europe/Moscow'): 
     local.setUTCDate(local.getUTCDate() - daysAgo);
     return local.toISOString().slice(0, 10);
   };
-  const agg = (since: string) => db.prepare(`SELECT COUNT(*) AS orders, COALESCE(SUM(total), 0) AS revenue FROM orders
-    WHERE status != 'cancelled' AND created_at >= ?`).get(since) as { orders: number; revenue: number };
+  const agg = (since: string) => db.prepare(`SELECT COUNT(*) AS orders, COALESCE(SUM(total), 0) AS revenue FROM orders o
+    WHERE status != 'cancelled' AND created_at >= ?${and}`).get(since, ...sa) as { orders: number; revenue: number };
   const month = agg(day(29));
-  const byDayRows = db.prepare(`SELECT date(created_at, ? || ' minutes') AS date, COUNT(*) AS orders, SUM(total) AS revenue FROM orders
-    WHERE status != 'cancelled' AND created_at >= ? GROUP BY date`).all(String(offset >= 0 ? `+${offset}` : offset), day(13)) as { date: string; orders: number; revenue: number }[];
+  const byDayRows = db.prepare(`SELECT date(created_at, ? || ' minutes') AS date, COUNT(*) AS orders, SUM(total) AS revenue FROM orders o
+    WHERE status != 'cancelled' AND created_at >= ?${and} GROUP BY date`).all(String(offset >= 0 ? `+${offset}` : offset), day(13), ...sa) as { date: string; orders: number; revenue: number }[];
   const byDay = Array.from({ length: 14 }, (_, i) => {
     const date = localDate(13 - i);
     const r = byDayRows.find((x) => x.date === date);
     return { date, orders: r?.orders ?? 0, revenue: r?.revenue ?? 0 };
   });
-  const count = (sql: string) => (db.prepare(sql).get() as { n: number }).n;
+  const count = (sql: string) => (db.prepare(sql + and).get(...sa) as { n: number }).n;
   return {
-    newOrders: count("SELECT COUNT(*) AS n FROM orders WHERE status = 'new'"),
-    activeOrders: count("SELECT COUNT(*) AS n FROM orders WHERE status IN ('new','confirmed','shipped')"),
+    newOrders: count("SELECT COUNT(*) AS n FROM orders o WHERE status = 'new'"),
+    activeOrders: count("SELECT COUNT(*) AS n FROM orders o WHERE status IN ('new','confirmed','shipped')"),
     today: agg(day(0)),
     week: agg(day(6)),
     month,
@@ -286,8 +313,8 @@ export function getStats(db: DB, now = new Date(), timeZone = 'Europe/Moscow'): 
       WHERE v.deleted = 0 AND p.deleted = 0 AND p.active = 1 AND v.stock IS NOT NULL AND v.stock <= 2 ORDER BY v.stock, p.title LIMIT 10`)
       .all() as any,
     topProducts: db.prepare(`SELECT oi.product_id AS productId, oi.title, SUM(oi.qty) AS qty, SUM(oi.qty * oi.price) AS revenue
-      FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.status != 'cancelled' AND o.created_at >= ?
-      GROUP BY oi.product_id ORDER BY qty DESC, revenue DESC LIMIT 5`).all(day(29)) as any,
+      FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.status != 'cancelled' AND o.created_at >= ?${and}
+      GROUP BY oi.product_id ORDER BY qty DESC, revenue DESC LIMIT 5`).all(day(29), ...sa) as any,
     byDay,
   };
 }

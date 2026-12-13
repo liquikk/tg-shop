@@ -150,7 +150,18 @@ CREATE TABLE broadcasts (
  * поэтому уже работающий магазин при обновлении получит только новые изменения.
  * Добавлять — только в конец, старые не менять.
  */
-export const MIGRATIONS = [SCHEMA_V1, SCHEMA_V2];
+// v3: заказ ссылается на промокод по id (переименование кода не сбивает счётчики),
+// автор товаров, промокодов и рассылок — для «песочницы» демо-режима
+const SCHEMA_V3 = `
+ALTER TABLE orders ADD COLUMN promo_id INTEGER;
+UPDATE orders SET promo_id = (SELECT p.id FROM promo_codes p WHERE p.code = orders.promo_code COLLATE NOCASE) WHERE promo_code IS NOT NULL;
+CREATE INDEX IF NOT EXISTS orders_promo ON orders(promo_id, user_id);
+ALTER TABLE products ADD COLUMN created_by INTEGER;
+ALTER TABLE promo_codes ADD COLUMN created_by INTEGER;
+ALTER TABLE broadcasts ADD COLUMN created_by INTEGER;
+`;
+
+export const MIGRATIONS = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
 
 export function migrate(db: DB): void {
   const current = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;

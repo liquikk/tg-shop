@@ -70,8 +70,8 @@ function Promos() {
       const body = {
         code: f.code, kind: f.kind, value: Number(f.value), minTotal: Number(f.minTotal) || 0,
         maxUses: f.maxUses ? Number(f.maxUses) : null,
-        // Действует до конца выбранного дня
-        expiresAt: f.expiresAt ? `${f.expiresAt}T23:59:59` : null,
+        // Сервер считает «до конца этого дня» по часовому поясу магазина
+        expiresAt: f.expiresAt || null,
         oncePerUser: f.oncePerUser, active: f.active,
       };
       if (editing.id) await api(`/api/admin/promos/${editing.id}`, { method: 'PUT', body });

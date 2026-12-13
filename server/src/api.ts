@@ -1,7 +1,7 @@
 // HTTP API мини-приложения.
 import type { Me, Order, OrderStatus } from '../../shared/types.ts';
 import { ONLINE_PAYMENT, ORDER_STATUSES, STATUS_LABELS } from '../../shared/types.ts';
-import { assertDemoAllowed, canSeeOrder, orderScope } from './access.ts';
+import { assertDemoAllowed, assertDemoOwner, canSeeOrder, claimCreated, hiddenFromMe, imageProduct, orderScope } from './access.ts';
 import { authenticate, listAdmins, revokeAdmin } from './auth.ts';
 import { broadcastInfo, sendBroadcast } from './broadcast.ts';
 import { AppError } from './db.ts';
@@ -157,8 +157,8 @@ export function buildApi(ctx: Ctx): Router {
   // ---------- Продавец ----------
 
   r.get('/api/admin/stats', (req) => {
-    admin(req);
-    return { json: getStats(db, new Date(), cfg.timeZone) };
+    const me = admin(req);
+    return { json: getStats(db, new Date(), cfg.timeZone, orderScope(cfg, me)) };
   });
 
   r.get('/api/admin/orders', (req) => {
@@ -183,40 +183,50 @@ export function buildApi(ctx: Ctx): Router {
   });
 
   r.get('/api/admin/products', (req) => {
-    admin(req);
-    return { json: listProducts(db, { includeInactive: true }) };
+    const me = admin(req);
+    const hidden = hiddenFromMe(db, cfg, me, 'product');
+    return { json: listProducts(db, { includeInactive: true }).filter((p) => !hidden.has(p.id)) };
   });
 
   r.post('/api/admin/products', async (req) => {
-    admin(req);
+    const me = admin(req);
     assertDemoAllowed(db, cfg, 'product');
-    return { status: 201, json: saveProduct(db, null, await req.json()) };
+    const p = saveProduct(db, null, await req.json());
+    claimCreated(db, cfg, me, 'product', p.id);
+    return { status: 201, json: getProduct(db, p.id) };
   });
 
   r.put('/api/admin/products/order', async (req) => {
     admin(req);
+    assertDemoAllowed(db, cfg, 'catalogOrder');
     reorderProducts(db, (await req.json()).ids);
   });
 
   r.get('/api/admin/products/:id', (req) => {
-    admin(req);
+    const me = admin(req);
     const p = getProduct(db, id(req.params.id));
-    if (!p) throw new AppError(404, 'Товар не найден');
+    if (!p || hiddenFromMe(db, cfg, me, 'product').has(p.id)) throw new AppError(404, 'Товар не найден');
     return { json: p };
   });
 
   r.put('/api/admin/products/:id', async (req) => {
-    admin(req);
-    return { json: saveProduct(db, id(req.params.id), await req.json()) };
+    const me = admin(req);
+    const pid = id(req.params.id);
+    assertDemoOwner(db, cfg, me, 'product', pid);
+    const body = await req.json();
+    // В демо свой товар остаётся скрытым из общего каталога
+    return { json: saveProduct(db, pid, cfg.demo ? { ...body, active: false } : body) };
   });
 
   r.delete('/api/admin/products/:id', (req) => {
-    admin(req);
+    const me = admin(req);
+    assertDemoOwner(db, cfg, me, 'product', id(req.params.id));
     deleteProduct(db, id(req.params.id));
   });
 
   r.post('/api/admin/products/:id/images', async (req) => {
-    admin(req);
+    const me = admin(req);
+    assertDemoOwner(db, cfg, me, 'product', id(req.params.id));
     assertDemoAllowed(db, cfg, 'image');
     const data = await req.bytes(MAX_IMAGE_BYTES);
     assertDemoAllowed(db, cfg, 'image', { bytes: data.length });
@@ -225,13 +235,15 @@ export function buildApi(ctx: Ctx): Router {
   });
 
   r.put('/api/admin/products/:id/images', async (req) => {
-    admin(req);
+    const me = admin(req);
+    assertDemoOwner(db, cfg, me, 'product', id(req.params.id));
     reorderImages(db, id(req.params.id), (await req.json()).ids);
     return { json: getProduct(db, id(req.params.id)) };
   });
 
   r.delete('/api/admin/images/:id', (req) => {
-    admin(req);
+    const me = admin(req);
+    assertDemoOwner(db, cfg, me, 'product', imageProduct(db, id(req.params.id)));
     deleteImage(db, id(req.params.id));
   });
 
@@ -255,23 +267,26 @@ export function buildApi(ctx: Ctx): Router {
   // ----- Промокоды -----
 
   r.get('/api/admin/promos', (req) => {
-    admin(req);
-    return { json: listPromos(db) };
+    const me = admin(req);
+    const hidden = hiddenFromMe(db, cfg, me, 'promo');
+    return { json: listPromos(db).filter((p) => !hidden.has(p.id)) };
   });
 
   r.post('/api/admin/promos', async (req) => {
-    admin(req);
+    const me = admin(req);
     assertDemoAllowed(db, cfg, 'promo');
-    return { status: 201, json: savePromo(db, null, await req.json()) };
+    return { status: 201, json: savePromo(db, null, await req.json(), { timeZone: cfg.timeZone, createdBy: cfg.demo ? me.id : null }) };
   });
 
   r.put('/api/admin/promos/:id', async (req) => {
-    admin(req);
-    return { json: savePromo(db, id(req.params.id), await req.json()) };
+    const me = admin(req);
+    assertDemoOwner(db, cfg, me, 'promo', id(req.params.id));
+    return { json: savePromo(db, id(req.params.id), await req.json(), { timeZone: cfg.timeZone }) };
   });
 
   r.delete('/api/admin/promos/:id', (req) => {
-    admin(req);
+    const me = admin(req);
+    assertDemoOwner(db, cfg, me, 'promo', id(req.params.id));
     deletePromo(db, id(req.params.id));
   });
 

@@ -6,10 +6,10 @@ import type { Order, OrderStatus } from '../../shared/types.ts';
 import { ORDER_STATUSES, STATUS_LABELS } from '../../shared/types.ts';
 import { formatPrice } from '../../shared/money.ts';
 import { DEMO_CUSTOMER, isAdmin, setAdmin, upsertUser } from './auth.ts';
-import { assertDemoAllowed, canSeeOrder } from './access.ts';
+import { assertDemoAllowed, canSeeOrder, claimCreated } from './access.ts';
 import { RateLimiter } from './ratelimit.ts';
 import { AppError, type DB } from './db.ts';
-import { onOrderPaid, onStatusChanged, webAppUrl, type Ctx } from './events.ts';
+import { onOrderPaid, onPaymentNeedsRefund, onStatusChanged, webAppUrl, type Ctx } from './events.ts';
 import { addImage } from './images.ts';
 import { PermanentSendError, flushOutbox, esc, sellerOrderMarkup, sellerOrderText, type Markup } from './notify.ts';
 import { listOrders, setOrderStatus, getOrder, markPaid, paymentProblem } from './orders.ts';
@@ -261,6 +261,9 @@ export function createBot(ctx: Ctx) {
       active: true,
       variants: (st.sizes || []).map((size) => ({ size, color: '', stock: null })),
     });
+    // Демо: товар посетителя виден только ему (в каталог для всех не попадает)
+    if (!realSeller(c)) claimCreated(db, cfg, c.from!, 'product', product.id);
+    const demoHidden = !realSeller(c) && cfg.demo;
     let failed = 0;
     for (const fileId of st.photos) {
       try {
@@ -282,7 +285,7 @@ export function createBot(ctx: Ctx) {
     await c.reply(
       `✅ Товар добавлен в магазин!\n\n<b>${esc(product.title)}</b> — ${formatPrice(product.price)}${esc(sizes)}` +
         (failed ? `\n\n⚠️ Не загрузилось фото: ${failed}. Добавьте их в приложении.` : '') +
-        '\n\nОписание, цвета и остатки можно дописать в приложении.',
+        (demoHidden ? '\n\n<i>Демо: товар видите только вы — в общий каталог он не попадает.</i>' : '\n\nОписание, цвета и остатки можно дописать в приложении.'),
       { parse_mode: 'HTML', reply_markup: kb },
     );
   };
@@ -331,8 +334,10 @@ export function createBot(ctx: Ctx) {
     const p = c.message.successful_payment;
     const m = /^order:(\d+)$/.exec(p.invoice_payload);
     if (!m) return;
-    const order = markPaid(db, Number(m[1]), p.telegram_payment_charge_id);
-    if (order) onOrderPaid(ctx, order);
+    const res = markPaid(db, Number(m[1]), p.telegram_payment_charge_id);
+    if (res.kind === 'paid') onOrderPaid(ctx, res.order);
+    else if (res.kind === 'cancelled' || res.kind === 'duplicate') onPaymentNeedsRefund(ctx, res.order, res.kind, p.telegram_payment_charge_id);
+    else if (res.kind === 'unknown') console.error(`Оплата без заказа: ${p.invoice_payload}, платёж ${p.telegram_payment_charge_id}`);
   });
 
   bot.catch((err) => console.error('Ошибка бота:', err.error));

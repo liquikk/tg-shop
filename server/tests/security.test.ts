@@ -95,8 +95,9 @@ test('демо: частота изменений в кабинете огран
   const { socks } = seedShop(ctx);
   const s = await startServer(ctx);
   try {
+    const own = (await s.call('POST', '/api/admin/products', { auth: tma(900), body: { ...socks, title: 'Мои носки' } })).json;
     const codes = new Set<number>();
-    for (let i = 0; i < 61; i++) codes.add((await s.call('PUT', `/api/admin/products/${socks.id}`, { auth: tma(900), body: { ...socks, title: `Носки ${i}` } })).status);
+    for (let i = 0; i < 61; i++) codes.add((await s.call('PUT', `/api/admin/products/${own.id}`, { auth: tma(900), body: { ...own, title: `Носки ${i}` } })).status);
     assert.ok(codes.has(200) && codes.has(429));
   } finally {
     await s.close();
@@ -175,4 +176,63 @@ test('лимитер: переполнение не сбрасывает лим�
   assert.equal(rl.take('attacker', 3), false);
   for (let i = 0; i < 500; i++) rl.take(`y${i}`, 4);
   assert.ok(rl.size <= 100);
+});
+
+test('демо: общий каталог и промокоды не изменить, свои товары видны только автору', async () => {
+  const ctx = makeCtx({ demo: true });
+  resetDemo(ctx.db);
+  const s = await startServer(ctx);
+  try {
+    const shop = (await s.call('GET', '/api/shop')).json;
+    const seeded = shop.products[0];
+    const scam = { ...seeded, title: 'Оплата только переводом на карту 0000', description: 'пишите @scammer' };
+    assert.equal((await s.call('PUT', `/api/admin/products/${seeded.id}`, { auth: tma(777), body: scam })).status, 403);
+    assert.equal((await s.call('DELETE', `/api/admin/products/${seeded.id}`, { auth: tma(777) })).status, 403);
+    assert.equal((await s.call('DELETE', `/api/admin/images/${seeded.images[0]}`, { auth: tma(777) })).status, 403);
+    assert.equal((await s.call('PUT', '/api/admin/products/order', { auth: tma(777), body: { ids: [] } })).status, 403);
+    const promos = (await s.call('GET', '/api/admin/promos', { auth: tma(777) })).json;
+    assert.equal((await s.call('PUT', `/api/admin/promos/${promos[0].id}`, { auth: tma(777), body: { ...promos[0], value: 90 } })).status, 403);
+    assert.equal((await s.call('DELETE', `/api/admin/promos/${promos[0].id}`, { auth: tma(777) })).status, 403);
+
+    // Свой товар: создаётся скрытым, в общий каталог не попадает, другой посетитель его не видит и не меняет
+    const mine = await s.call('POST', '/api/admin/products', { auth: tma(777), body: { ...scam, id: undefined, active: true } });
+    assert.equal(mine.status, 201);
+    assert.equal(mine.json.active, false);
+    const edited = await s.call('PUT', `/api/admin/products/${mine.json.id}`, { auth: tma(777), body: { ...mine.json, active: true } });
+    assert.equal(edited.json.active, false);
+    assert.ok(!(await s.call('GET', '/api/shop')).text.includes('scammer'));
+    assert.equal((await s.call('GET', `/api/admin/products/${mine.json.id}`, { auth: tma(777) })).status, 200, 'автор видит предпросмотр');
+    assert.equal((await s.call('GET', `/api/admin/products/${mine.json.id}`, { auth: tma(888) })).status, 404);
+    assert.ok(!(await s.call('GET', '/api/admin/products', { auth: tma(888) })).text.includes('scammer'));
+    assert.equal((await s.call('PUT', `/api/admin/products/${mine.json.id}`, { auth: tma(888), body: mine.json })).status, 403);
+
+    const promo = await s.call('POST', '/api/admin/promos', { auth: tma(777), body: { code: 'MY777', kind: 'percent', value: 5 } });
+    assert.equal((await s.call('PUT', `/api/admin/promos/${promo.json.id}`, { auth: tma(777), body: { ...promo.json, value: 7 } })).status, 200);
+    assert.ok(!(await s.call('GET', '/api/admin/promos', { auth: tma(888) })).text.includes('MY777'));
+  } finally {
+    await s.close();
+  }
+});
+
+test('демо: чужие рассылки и статистика по чужим заказам не видны', async () => {
+  const ctx = makeCtx({ demo: true });
+  resetDemo(ctx.db);
+  const { socks } = seedShop(ctx);
+  const s = await startServer(ctx);
+  try {
+    await s.call('POST', '/api/admin/broadcast', { auth: tma(500), body: { text: 'Мой телефон +79990001122' } });
+    const info = await s.call('GET', '/api/admin/broadcast', { auth: tma(777) });
+    assert.ok(!info.text.includes('9990001122'));
+    assert.equal((await s.call('GET', '/api/admin/broadcast', { auth: tma(500) })).json.history.length, 1);
+
+    const before = (await s.call('GET', '/api/admin/stats', { auth: tma(777) })).json;
+    await s.call('POST', '/api/orders', { auth: tma(500), body: orderBody([{ variantId: socks.variants[0].id, qty: 3 }]) });
+    const after = (await s.call('GET', '/api/admin/stats', { auth: tma(777) })).json;
+    assert.deepEqual(after.today, before.today);
+    assert.equal(after.newOrders, before.newOrders);
+    await s.call('POST', '/api/orders', { auth: tma(777), body: orderBody([{ variantId: socks.variants[0].id, qty: 1 }]) });
+    assert.equal((await s.call('GET', '/api/admin/stats', { auth: tma(777) })).json.newOrders, before.newOrders + 1, 'свои заказы считаются');
+  } finally {
+    await s.close();
+  }
 });

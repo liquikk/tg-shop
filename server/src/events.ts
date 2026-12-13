@@ -3,7 +3,7 @@ import type { Order, OrderStatus } from '../../shared/types.ts';
 import type { Config } from './config.ts';
 import type { DB } from './db.ts';
 import { listAdminIds } from './auth.ts';
-import { customerMarkup, customerStatusText, enqueue, sellerOrderMarkup, sellerOrderText } from './notify.ts';
+import { esc, customerMarkup, customerStatusText, enqueue, sellerOrderMarkup, sellerOrderText } from './notify.ts';
 import { getSettings } from './shop.ts';
 import { formatPrice } from '../../shared/money.ts';
 
@@ -47,6 +47,19 @@ export function onStatusChanged({ db, cfg }: Ctx, order: Order, prev: OrderStatu
     for (const adminId of listAdminIds(db, cfg)) {
       enqueue(db, adminId, `✖️ Клиент отменил заказ №${order.id}`, sellerOrderMarkup(order, url));
     }
+  }
+}
+
+/** Платёж, который продавцу нужно вернуть: заказ был отменён или оплачен повторно. */
+export function onPaymentNeedsRefund({ db, cfg }: Ctx, order: Order, reason: 'cancelled' | 'duplicate', chargeId: string): void {
+  console.warn(`Оплата заказа №${order.id} требует возврата (${reason}), платёж ${chargeId}`);
+  if (!cfg.botToken) return;
+  const url = webAppUrl(cfg);
+  const why = reason === 'cancelled' ? ', но заказ был отменён' : ' повторно — заказ уже был оплачен';
+  const text = `⚠️ Заказ №${order.id} оплачен${why}. Верните покупателю ${formatPrice(order.total)} в кабинете платёжного сервиса.\nПлатёж: <code>${esc(chargeId)}</code>`;
+  for (const adminId of listAdminIds(db, cfg)) enqueue(db, adminId, text, sellerOrderMarkup(order, url));
+  if (order.userId) {
+    enqueue(db, order.userId, `Оплата по заказу №${order.id} получена${why}. Продавец вернёт деньги — мы уже сообщили ему.`);
   }
 }
 

@@ -36,7 +36,7 @@ const SIZE_PRESETS = [
 ];
 
 export function ProductEditor({ id }: { id: number | null }) {
-  const { shop, reloadShop, toast } = useStore();
+  const { shop, reloadShop, toast, demo } = useStore();
   const [loading, setLoading] = useState(id !== null);
   const [notFound, setNotFound] = useState(false);
   const [title, setTitle] = useState('');
@@ -233,6 +233,12 @@ export function ProductEditor({ id }: { id: number | null }) {
       <PageHeader title={id === null ? 'Новый товар' : 'Редактирование'} backTo="/admin/products"
         right={id !== null ? <button className="icon-btn" onClick={() => navigate(`/p/${id}`)} aria-label="Посмотреть в каталоге"><Icon name="eye" /></button> : null} />
 
+      {demo ? (
+        <div className="alert demo-note">
+          Демо: товары витрины только для просмотра. Добавьте свой товар — его можно менять как угодно,
+          но в общий каталог он не попадёт: видите его только вы.
+        </div>
+      ) : null}
       <section className="form-section">
         <h2>Фото <span className="muted">{photos.length}/10</span></h2>
         <div className="photo-grid">

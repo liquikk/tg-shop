@@ -146,12 +146,14 @@ test('продавец: новый промокод сразу работает 
 
 test('скрытый товар: покупатель не видит, продавец видит предпросмотр', async ({ page }) => {
   await asRole(page, 'Продавец');
-  await page.goto('/#/admin/products');
-  await page.locator('.admin-product, .admin-products a, .admin-products li').first().click();
-  const id = page.url().match(/products\/(\d+)/)![1];
-  await page.locator('.switch').first().click(); // «Показывать в магазине»
+  // В демо товары витрины менять нельзя, а новый товар посетителя скрыт из общего каталога
+  await page.goto('/#/admin/products/new');
+  await page.getByPlaceholder('Например: Свитер из мериноса').fill('Мой тестовый шарф');
+  await page.getByPlaceholder('3490').fill('2500');
   await mainButton(page).click();
-  await expect(page.locator('.toast').first()).toBeVisible();
+  await expect(page.locator('.toast', { hasText: 'Товар добавлен' })).toBeVisible();
+  await expect(page).toHaveURL(/products\/\d+/);
+  const id = page.url().match(/products\/(\d+)/)![1];
   await page.goto(`/#/p/${id}`);
   await expect(page.locator('.preview-banner')).toContainText('скрыт');
 
