@@ -1,0 +1,20 @@
+# Деплой на Render: New → Blueprint → выбрать этот репозиторий.
+services:
+  - type: web
+    name: tg-shop-demo
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: node --disable-warning=ExperimentalWarning server/src/index.ts
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DEMO
+        value: "1"
+      - key: BOT_TOKEN
+        sync: false
+      - key: PUBLIC_URL
+        sync: false
+      - key: ADMIN_PASSWORD
+        generateValue: true

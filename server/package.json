@@ -1,0 +1,12 @@
+{
+  "name": "@tg-shop/server",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "grammy": "^1.48.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.0.2"
+  }
+}

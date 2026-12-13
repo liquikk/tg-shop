@@ -1,0 +1,154 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import type { Me, Product, ShopData, Variant } from '../../shared/types.ts';
+import { api, getDemoRole, setDemo, setDemoRole } from './api.ts';
+import { inTelegram } from './tg.ts';
+
+export interface CartItem {
+  productId: number;
+  variantId: number;
+  qty: number;
+}
+
+export interface CartLine extends CartItem {
+  product: Product | null;
+  variant: Variant | null;
+  /** Сколько можно купить сейчас (null — без ограничений) */
+  available: number | null;
+  problem: string | null;
+}
+
+interface Toast {
+  id: number;
+  text: string;
+  action?: { label: string; onClick: () => void };
+  tone?: 'default' | 'error';
+}
+
+interface Store {
+  demo: boolean;
+  botConnected: boolean;
+  shop: ShopData | null;
+  shopError: string | null;
+  reloadShop: () => Promise<void>;
+  me: Me | null;
+  role: 'customer' | 'seller';
+  switchRole: (r: 'customer' | 'seller') => void;
+  cart: CartItem[];
+  lines: CartLine[];
+  cartCount: number;
+  cartTotal: number;
+  addToCart: (productId: number, variantId: number, qty: number) => void;
+  setQty: (variantId: number, qty: number) => void;
+  removeFromCart: (variantId: number) => void;
+  clearCart: () => void;
+  toast: (text: string, opts?: Omit<Toast, 'id' | 'text'>) => void;
+  toasts: Toast[];
+}
+
+const Ctx = createContext<Store | null>(null);
+
+export function useStore(): Store {
+  const s = useContext(Ctx);
+  if (!s) throw new Error('StoreProvider is missing');
+  return s;
+}
+
+const CART_KEY = 'cart:v1';
+
+function loadCart(): CartItem[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(CART_KEY) || '[]');
+    return Array.isArray(v) ? v.filter((i) => i && Number.isInteger(i.variantId) && i.qty > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function StoreProvider({ children }: { children: ReactNode }) {
+  const [demo, setDemoState] = useState(false);
+  const [botConnected, setBotConnected] = useState(false);
+  const [shop, setShop] = useState<ShopData | null>(null);
+  const [shopError, setShopError] = useState<string | null>(null);
+  const [me, setMe] = useState<Me | null>(null);
+  const [role, setRole] = useState<'customer' | 'seller'>(getDemoRole());
+  const [cart, setCart] = useState<CartItem[]>(loadCart);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+
+  const reloadShop = useCallback(async () => {
+    try {
+      setShop(await api<ShopData>('/api/shop'));
+      setShopError(null);
+    } catch (e) {
+      setShopError((e as Error).message);
+    }
+  }, []);
+
+  const loadMe = useCallback(async () => {
+    try {
+      setMe(await api<Me>('/api/me'));
+    } catch {
+      setMe(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      const cfg = await api<{ demo: boolean; botConnected: boolean }>('/api/config').catch(() => ({ demo: false, botConnected: false }));
+      setDemo(cfg.demo && !inTelegram);
+      setDemoState(cfg.demo);
+      setBotConnected(cfg.botConnected);
+      await Promise.all([reloadShop(), inTelegram || cfg.demo ? loadMe() : Promise.resolve()]);
+    })();
+  }, [reloadShop, loadMe]);
+
+  useEffect(() => {
+    localStorage.setItem(CART_KEY, JSON.stringify(cart));
+  }, [cart]);
+
+  const switchRole = useCallback((r: 'customer' | 'seller') => {
+    setDemoRole(r);
+    setRole(r);
+    loadMe();
+  }, [loadMe]);
+
+  const toast = useCallback((text: string, opts: Omit<Toast, 'id' | 'text'> = {}) => {
+    const id = Date.now() + Math.random();
+    setToasts((t) => [...t.slice(-2), { id, text, ...opts }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), opts.action ? 3500 : 2500);
+  }, []);
+
+  const addToCart = useCallback((productId: number, variantId: number, qty: number) => {
+    setCart((c) => {
+      const found = c.find((i) => i.variantId === variantId);
+      if (found) return c.map((i) => (i.variantId === variantId ? { ...i, qty: Math.min(20, i.qty + qty) } : i));
+      return [...c, { productId, variantId, qty }];
+    });
+  }, []);
+  const setQty = useCallback((variantId: number, qty: number) => {
+    setCart((c) => (qty <= 0 ? c.filter((i) => i.variantId !== variantId) : c.map((i) => (i.variantId === variantId ? { ...i, qty: Math.min(20, qty) } : i))));
+  }, []);
+  const removeFromCart = useCallback((variantId: number) => setCart((c) => c.filter((i) => i.variantId !== variantId)), []);
+  const clearCart = useCallback(() => setCart([]), []);
+
+  const lines = useMemo<CartLine[]>(() => {
+    return cart.map((item) => {
+      const product = shop?.products.find((p) => p.id === item.productId) ?? null;
+      const variant = product?.variants.find((v) => v.id === item.variantId) ?? null;
+      let problem: string | null = null;
+      const available = variant ? variant.stock : 0;
+      if (shop && (!product || !variant)) problem = 'Товар больше не продаётся';
+      else if (available !== null && available === 0) problem = 'Закончился';
+      else if (available !== null && item.qty > available) problem = `В наличии только ${available} шт.`;
+      return { ...item, product, variant, available, problem };
+    });
+  }, [cart, shop]);
+
+  const cartCount = cart.reduce((s, i) => s + i.qty, 0);
+  const cartTotal = lines.reduce((s, l) => s + (l.product ? l.product.price * l.qty : 0), 0);
+
+  const value: Store = {
+    demo, botConnected, shop, shopError, reloadShop, me, role, switchRole, cart, lines, cartCount, cartTotal,
+    addToCart, setQty, removeFromCart, clearCart, toast, toasts,
+  };
+  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+}

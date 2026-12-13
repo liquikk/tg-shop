@@ -1,0 +1,350 @@
+// Telegram-бот: открывает магазин, присылает продавцу заказы и помогает добавить товар прямо из чата.
+import { Bot, GrammyError, InlineKeyboard, InputFile, Keyboard, webhookCallback, type Context } from 'grammy';
+import crypto from 'node:crypto';
+import type http from 'node:http';
+import type { OrderStatus } from '../../shared/types.ts';
+import { ORDER_STATUSES, STATUS_LABELS } from '../../shared/types.ts';
+import { formatPrice } from '../../shared/money.ts';
+import { isAdmin, setAdmin, upsertUser } from './auth.ts';
+import { AppError, type DB } from './db.ts';
+import { onStatusChanged, webAppUrl, type Ctx } from './events.ts';
+import { addImage } from './images.ts';
+import { PermanentSendError, flushOutbox, esc, sellerOrderMarkup, sellerOrderText, type Markup } from './notify.ts';
+import { listOrders, setOrderStatus, getOrder } from './orders.ts';
+import { getSettings, listCategories, saveProduct } from './shop.ts';
+
+// ---------- Пошаговое добавление товара ----------
+
+export interface AddState {
+  step: 'photos' | 'title' | 'price' | 'sizes' | 'category';
+  photos: string[];
+  title?: string;
+  price?: number;
+  sizes?: string[];
+  lastGroup?: string;
+}
+
+function getState(db: DB, chatId: number): AddState | null {
+  const row = db.prepare('SELECT state, updated_at FROM bot_state WHERE chat_id = ?').get(chatId) as { state: string; updated_at: number } | undefined;
+  if (!row || Date.now() - row.updated_at > 24 * 3600_000) return null;
+  return JSON.parse(row.state);
+}
+
+function setState(db: DB, chatId: number, state: AddState | null): void {
+  if (!state) db.prepare('DELETE FROM bot_state WHERE chat_id = ?').run(chatId);
+  else db.prepare('INSERT INTO bot_state (chat_id, state, updated_at) VALUES (?, ?, ?) ON CONFLICT(chat_id) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at')
+    .run(chatId, JSON.stringify(state), Date.now());
+}
+
+/** «S, M, L» / «42-44, 46» / «-» → список размеров */
+export function parseSizes(text: string): string[] {
+  const t = text.trim();
+  if (!t || /^(-|—|нет|без размер(а|ов)?)$/i.test(t)) return [];
+  return [...new Set(t.split(/[,;\n]+/).map((s) => s.trim()).filter(Boolean))].slice(0, 20).map((s) => s.slice(0, 20));
+}
+
+export function parsePrice(text: string): number | null {
+  const n = Number(text.replace(/[\s ₽рубр.]/gi, '').replace(',', '.'));
+  if (!Number.isFinite(n) || n <= 0 || n > 10_000_000) return null;
+  return Math.round(n);
+}
+
+const SELLER_KEYBOARD = new Keyboard().text('➕ Добавить товар').text('📦 Заказы').resized().persistent();
+
+export function createBot(ctx: Ctx) {
+  const { db, cfg } = ctx;
+  const bot = new Bot(cfg.botToken);
+  const url = webAppUrl(cfg);
+
+  const seller = (c: Context) => !!c.from && isAdmin(db, cfg, c.from.id);
+  const shopButton = (text = '🛍 Открыть магазин') => (url ? new InlineKeyboard().webApp(text, url) : undefined);
+
+  bot.use(async (c, next) => {
+    if (c.from && !c.from.is_bot) upsertUser(db, c.from);
+    await next();
+  });
+
+  bot.command('start', async (c) => {
+    const s = getSettings(db);
+    const lines = [`${s.logoEmoji} <b>${esc(s.name)}</b>`, s.tagline ? esc(s.tagline) : '', '', 'Каталог, корзина и заказ — в один тап, прямо в Telegram.'];
+    if (!url) lines.push('', '<i>Магазин ещё не опубликован: продавцу нужно указать PUBLIC_URL.</i>');
+    await c.reply(lines.filter((l, i) => l || i > 1).join('\n'), { parse_mode: 'HTML', reply_markup: shopButton() });
+    if (seller(c)) {
+      await c.reply('Вы продавец этого магазина. Новые заказы будут приходить сюда.\n\n/add — добавить товар\n/orders — активные заказы', { reply_markup: SELLER_KEYBOARD });
+    }
+  });
+
+  bot.command('admin', async (c) => {
+    const pass = (c.match || '').trim();
+    await c.deleteMessage().catch(() => {}); // пароль не остаётся в чате
+    if (!cfg.adminPassword || !pass || !safeEqual(pass, cfg.adminPassword)) {
+      await c.reply('Неверный пароль.');
+      return;
+    }
+    setAdmin(db, c.from!);
+    await c.reply('Готово! Теперь вы продавец: заказы будут приходить в этот чат.\n\n/add — добавить товар\n/orders — активные заказы', { reply_markup: SELLER_KEYBOARD });
+  });
+
+  bot.command('help', (c) =>
+    c.reply(seller(c)
+      ? '/add — добавить товар\n/orders — активные заказы\n/cancel — прервать добавление товара\n\nОстатки, описание и настройки удобнее менять в приложении.'
+      : 'Нажмите кнопку «Магазин» внизу, чтобы открыть каталог.', { reply_markup: shopButton() }),
+  );
+
+  // ----- Заказы -----
+
+  const showOrders = async (c: Context) => {
+    if (!seller(c)) return;
+    const orders = listOrders(db, { status: 'active', limit: 20 });
+    if (!orders.length) {
+      await c.reply('Активных заказов нет 🌿', { reply_markup: url ? new InlineKeyboard().webApp('📋 Все заказы', `${url}/#/admin/orders`) : undefined });
+      return;
+    }
+    for (const o of orders.slice().reverse()) {
+      await c.reply(sellerOrderText(o), { parse_mode: 'HTML', reply_markup: sellerOrderMarkup(o, url) });
+    }
+  };
+  bot.command('orders', showOrders);
+  bot.hears('📦 Заказы', showOrders);
+
+  bot.callbackQuery(/^st:(\d+):(\w+)$/, async (c) => {
+    if (!seller(c)) return c.answerCallbackQuery({ text: 'Доступно только продавцу' });
+    const orderId = Number(c.match[1]);
+    const status = c.match[2] as OrderStatus;
+    if (!ORDER_STATUSES.includes(status)) return c.answerCallbackQuery();
+    try {
+      const { order, prev } = setOrderStatus(db, orderId, status);
+      onStatusChanged(ctx, order, prev, 'seller');
+      await c.editMessageText(sellerOrderText(order), { parse_mode: 'HTML', reply_markup: sellerOrderMarkup(order, url) }).catch(() => {});
+      await c.answerCallbackQuery({ text: `Заказ №${order.id}: ${STATUS_LABELS[order.status]}` });
+    } catch (e) {
+      const order = getOrder(db, orderId);
+      if (order) await c.editMessageText(sellerOrderText(order), { parse_mode: 'HTML', reply_markup: sellerOrderMarkup(order, url) }).catch(() => {});
+      await c.answerCallbackQuery({ text: e instanceof AppError ? e.message : 'Не получилось', show_alert: true });
+    }
+  });
+
+  // ----- Добавление товара -----
+
+  const startAdd = async (c: Context) => {
+    if (!seller(c)) return;
+    setState(db, c.chat!.id, { step: 'photos', photos: [] });
+    await c.reply('Пришлите 1–8 фото товара (можно альбомом). Когда закончите, нажмите «Готово».\n\n/cancel — передумали',
+      { reply_markup: new InlineKeyboard().text('Готово ✅', 'add:photos').text('Без фото', 'add:nophotos') });
+  };
+  bot.command('add', startAdd);
+  bot.hears('➕ Добавить товар', startAdd);
+
+  bot.command('cancel', async (c) => {
+    setState(db, c.chat.id, null);
+    await c.reply('Хорошо, отменил.', seller(c) ? { reply_markup: SELLER_KEYBOARD } : {});
+  });
+
+  bot.on('message:photo', async (c) => {
+    if (!seller(c)) return;
+    const st = getState(db, c.chat.id);
+    if (!st || st.step !== 'photos') {
+      await c.reply('Чтобы добавить товар с этим фото, нажмите /add и пришлите фото ещё раз.');
+      return;
+    }
+    if (st.photos.length >= 8) return;
+    // Самое большое фото, но не больше 1280 px — этого хватает для каталога
+    const sizes = c.message.photo;
+    const best = [...sizes].reverse().find((p) => Math.max(p.width, p.height) <= 1280) ?? sizes[sizes.length - 1];
+    st.photos.push(best.file_id);
+    const group = c.message.media_group_id;
+    const announce = !group || group !== st.lastGroup;
+    st.lastGroup = group;
+    setState(db, c.chat.id, st);
+    if (announce) {
+      await c.reply(group ? 'Фото получены. Можно добавить ещё или нажать «Готово».' : `Фото ${st.photos.length} добавлено.`,
+        { reply_markup: new InlineKeyboard().text('Готово ✅', 'add:photos') });
+    }
+  });
+
+  bot.callbackQuery(/^add:(photos|nophotos)$/, async (c) => {
+    await c.answerCallbackQuery();
+    if (!seller(c)) return;
+    const st = getState(db, c.chat!.id);
+    if (!st || st.step !== 'photos') return;
+    if (c.match[1] === 'photos' && !st.photos.length) {
+      await c.reply('Сначала пришлите хотя бы одно фото или нажмите «Без фото».');
+      return;
+    }
+    if (c.match[1] === 'nophotos') st.photos = [];
+    st.step = 'title';
+    setState(db, c.chat!.id, st);
+    await c.reply(`${st.photos.length ? `Фото: ${st.photos.length}. ` : ''}Как называется товар?`);
+  });
+
+  bot.callbackQuery('add:nosizes', async (c) => {
+    await c.answerCallbackQuery();
+    const st = getState(db, c.chat!.id);
+    if (!st || st.step !== 'sizes' || !seller(c)) return;
+    st.sizes = [];
+    await askCategory(c, st);
+  });
+
+  const askCategory = async (c: Context, st: AddState) => {
+    const cats = listCategories(db);
+    if (!cats.length) return finishAdd(c, st, null);
+    st.step = 'category';
+    setState(db, c.chat!.id, st);
+    const kb = new InlineKeyboard();
+    cats.forEach((cat, i) => {
+      kb.text(`${cat.emoji} ${cat.title}`.trim(), `add:cat:${cat.id}`);
+      if (i % 2 === 1) kb.row();
+    });
+    kb.row().text('Без категории', 'add:cat:0');
+    await c.reply('В какую категорию?', { reply_markup: kb });
+  };
+
+  bot.callbackQuery(/^add:cat:(\d+)$/, async (c) => {
+    await c.answerCallbackQuery();
+    const st = getState(db, c.chat!.id);
+    if (!st || st.step !== 'category' || !seller(c)) return;
+    await c.editMessageReplyMarkup().catch(() => {});
+    await finishAdd(c, st, Number(c.match[1]) || null);
+  });
+
+  const finishAdd = async (c: Context, st: AddState, categoryId: number | null) => {
+    setState(db, c.chat!.id, null);
+    const product = saveProduct(db, null, {
+      title: st.title!,
+      description: '',
+      price: st.price!,
+      oldPrice: null,
+      categoryId,
+      badge: 'Новинка',
+      active: true,
+      variants: (st.sizes || []).map((size) => ({ size, color: '', stock: null })),
+    });
+    let failed = 0;
+    for (const fileId of st.photos) {
+      try {
+        const file = await c.api.getFile(fileId);
+        const res = await fetch(`https://api.telegram.org/file/bot${cfg.botToken}/${file.file_path}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        addImage(db, product.id, new Uint8Array(await res.arrayBuffer()));
+      } catch (e) {
+        failed++;
+        console.error('Фото не загрузилось:', (e as Error).message);
+      }
+    }
+    const sizes = st.sizes?.length ? `\nРазмеры: ${st.sizes.join(', ')}` : '';
+    const kb = url
+      ? new InlineKeyboard().webApp('✏️ Описание и остатки', `${url}/#/admin/products/${product.id}`).row().webApp('👀 Посмотреть в магазине', `${url}/#/p/${product.id}`)
+      : undefined;
+    await c.reply(
+      `✅ Товар добавлен в магазин!\n\n<b>${esc(product.title)}</b> — ${formatPrice(product.price)}${esc(sizes)}` +
+        (failed ? `\n\n⚠️ Не загрузилось фото: ${failed}. Добавьте их в приложении.` : '') +
+        '\n\nОписание, цвета и остатки можно дописать в приложении.',
+      { parse_mode: 'HTML', reply_markup: kb },
+    );
+  };
+
+  bot.on('message:text', async (c) => {
+    const st = seller(c) ? getState(db, c.chat.id) : null;
+    const text = c.message.text.trim();
+    if (!st) {
+      if (!text.startsWith('/')) await c.reply('Магазин открывается кнопкой ниже 👇', { reply_markup: shopButton() });
+      return;
+    }
+    if (st.step === 'photos') {
+      await c.reply('Пришлите фото или нажмите «Готово» / «Без фото» выше.');
+    } else if (st.step === 'title') {
+      if (text.length < 2 || text.length > 80) return void (await c.reply('Название — от 2 до 80 символов. Попробуйте ещё раз.'));
+      st.title = text;
+      st.step = 'price';
+      setState(db, c.chat.id, st);
+      await c.reply('Цена в рублях? Например: 3490');
+    } else if (st.step === 'price') {
+      const price = parsePrice(text);
+      if (!price) return void (await c.reply('Не понял цену. Напишите число, например 3490.'));
+      st.price = price;
+      st.step = 'sizes';
+      setState(db, c.chat.id, st);
+      await c.reply('Какие размеры? Напишите через запятую, например: S, M, L\n\nЕсли размеров нет — нажмите кнопку.',
+        { reply_markup: new InlineKeyboard().text('Без размеров', 'add:nosizes') });
+    } else if (st.step === 'sizes') {
+      st.sizes = parseSizes(text);
+      await askCategory(c, st);
+    } else if (st.step === 'category') {
+      await c.reply('Выберите категорию кнопкой выше.');
+    }
+  });
+
+  bot.catch((err) => console.error('Ошибка бота:', err.error));
+
+  return bot;
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+/** Запускает бота: webhook, если есть https-адрес, иначе long polling. Возвращает обработчик webhook для http-сервера. */
+export async function startBot(ctx: Ctx): Promise<{
+  webhook: ((req: http.IncomingMessage, res: http.ServerResponse, pathname: string) => boolean) | undefined;
+  sendDocument: (chatId: number, name: string, data: Uint8Array, caption?: string) => Promise<void>;
+  stop: () => Promise<void>;
+}> {
+  const { db, cfg } = ctx;
+  const bot = createBot(ctx);
+  const url = webAppUrl(cfg);
+
+  await bot.api.setMyCommands([{ command: 'start', description: 'Открыть магазин' }, { command: 'help', description: 'Помощь' }]).catch(logTg);
+  if (url) {
+    await bot.api.setChatMenuButton({ menu_button: { type: 'web_app', text: 'Магазин', web_app: { url } } }).catch(logTg);
+  }
+
+  // Отправка накопившихся уведомлений
+  const send = async (chatId: number, text: string, markup: Markup | null) => {
+    try {
+      await bot.api.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: markup ?? undefined, link_preview_options: { is_disabled: true } });
+    } catch (e) {
+      if (e instanceof GrammyError && [400, 403].includes(e.error_code)) throw new PermanentSendError(e.description);
+      throw e;
+    }
+  };
+  let busy = false;
+  const timer = setInterval(async () => {
+    if (busy) return;
+    busy = true;
+    try { await flushOutbox(db, send); } catch (e) { console.error(e); } finally { busy = false; }
+  }, 2000);
+
+  let webhook: ((req: http.IncomingMessage, res: http.ServerResponse, pathname: string) => boolean) | undefined;
+  if (url) {
+    const secret = crypto.createHash('sha256').update(`webhook:${cfg.botToken}`).digest('hex').slice(0, 32);
+    const hookPath = `/tg/${secret}`;
+    const handle = webhookCallback(bot, 'http', { secretToken: secret });
+    webhook = (req, res, pathname) => {
+      if (pathname !== hookPath || req.method !== 'POST') return false;
+      handle(req, res).catch((e: unknown) => { console.error(e); res.statusCode = 500; res.end(); });
+      return true;
+    };
+    await bot.api.setWebhook(`${url}${hookPath}`, { secret_token: secret, allowed_updates: ['message', 'callback_query'] }).catch(logTg);
+    console.log('Бот: webhook', `${url}/tg/…`);
+  } else {
+    await bot.api.deleteWebhook().catch(logTg);
+    bot.start({ allowed_updates: ['message', 'callback_query'], onStart: (me) => console.log(`Бот @${me.username}: long polling`) }).catch(logTg);
+  }
+
+  return {
+    webhook,
+    sendDocument: async (chatId, name, data, caption) => {
+      await bot.api.sendDocument(chatId, new InputFile(data, name), { caption });
+    },
+    stop: async () => {
+      clearInterval(timer);
+      if (bot.isRunning()) await bot.stop();
+    },
+  };
+}
+
+function logTg(e: unknown) {
+  console.error('Telegram:', e instanceof Error ? e.message : e);
+}
