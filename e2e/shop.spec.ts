@@ -225,31 +225,35 @@ test('фото привязаны к цветам: выбрав цвет, пок
     await page.getByRole('button', { name: c }).click();
     await page.getByRole('button', { name: 'Готово' }).click();
   }
-  await page.getByRole('button', { name: 'Создать варианты' }).click();
+  // Цвета сразу дают строки вариантов — «Создать варианты» нужен только для размеров
   await expect(page.locator('.variant-row')).toHaveCount(2);
+  await expect(page.locator('.photo-group')).toHaveCount(3);
 
-  // Три фото: общее, графит, шалфей — нарочно не в порядке цветов
-  await page.locator('input[type=file]').setInputFiles([
-    { name: 'common.png', mimeType: 'image/png', buffer: await pngOf(page, '#eeeeee') },
-    { name: 'graphite.png', mimeType: 'image/png', buffer: await pngOf(page, '#55555c') },
-    { name: 'sage.png', mimeType: 'image/png', buffer: await pngOf(page, '#a3b18a') },
-  ]);
+  // Фото добавляются прямо в группу цвета
+  const upload = async (button: string, color: string) => {
+    const chooser = page.waitForEvent('filechooser');
+    await page.getByRole('button', { name: button, exact: true }).click();
+    await (await chooser).setFiles({ name: `${color}.png`, mimeType: 'image/png', buffer: await pngOf(page, color) });
+  };
+  await upload('Добавить фото', '#eeeeee');
+  await upload('Добавить фото: Графит', '#55555c');
+  await upload('Добавить фото: Шалфей', '#a3b18a');
   await expect(page.locator('.photo-cell')).toHaveCount(3);
-  await page.getByLabel('Цвет фото 2').selectOption('Графит');
-  await page.getByLabel('Цвет фото 3').selectOption('Шалфей');
-  await expect(page.locator('.photo-color').nth(1)).toContainText('Графит');
+  await expect(page.locator('.photo-group').nth(0).locator('.photo-cell')).toHaveCount(1);
   await mainButton(page).click();
   await expect(page.locator('.toast', { hasText: 'Товар добавлен' })).toBeVisible();
   await expect(page).toHaveURL(/products\/\d+/);
   const id = page.url().match(/products\/(\d+)/)![1];
 
-  // После сохранения цвета фото на месте, у каждого фото свой адрес
-  await expect(page.locator('.photo-color').nth(0)).toContainText('Все цвета');
-  await expect(page.locator('.photo-color').nth(1)).toContainText('Графит');
-  await expect(page.locator('.photo-color').nth(2)).toContainText('Шалфей');
-  const src = await page.locator('.photo-cell img').evaluateAll((els) => els.map((e) => e.getAttribute('src')));
-  expect(new Set(src).size).toBe(3);
-  const [common, graphite, sage] = src;
+  // После сохранения фото по своим группам: шалфей, графит, общие; обложка — первое фото первого цвета
+  await expect(page.locator('.photo-cell img')).toHaveCount(3);
+  const group = (i: number) => page.locator('.photo-group').nth(i).locator('.photo-cell img');
+  const sage = await group(0).getAttribute('src');
+  const graphite = await group(1).getAttribute('src');
+  const common = await group(2).getAttribute('src');
+  expect(new Set([sage, graphite, common]).size).toBe(3);
+  await expect(page.locator('.photo-group').nth(0).locator('.photo-main')).toHaveText('Обложка');
+
 
   await page.goto(`/#/p/${id}`);
   const slides = page.locator('.gallery-slide img');
@@ -258,6 +262,8 @@ test('фото привязаны к цветам: выбрав цвет, пок
   await expect(slides).toHaveCount(2);
   await expect(slides.nth(0)).toHaveAttribute('src', sage!);
   await expect(slides.nth(1)).toHaveAttribute('src', common!);
+  // Цвета выбираются по миниатюрам фото
+  await expect(page.locator('.swatch-tile')).toHaveCount(2);
   // Графит: его фото и общее, фото шалфея нет
   await page.getByRole('button', { name: 'Графит' }).click();
   await expect(slides).toHaveCount(2);

@@ -120,6 +120,10 @@ function ProductView({ p: product, preview }: { p: Product; preview?: boolean })
   const related = shop!.products.filter((x) => x.id !== p.id && x.categoryId === p.categoryId).slice(0, 4);
   const status = variant ? stockText(variant.stock) : null;
   const shown = photosForColor(p.images, p.imageColors ?? [], color);
+  const imageColors = p.imageColors ?? [];
+  const colorPhoto = colors.some((c) => imageColors.includes(c))
+    ? (c: string) => p.images[imageColors.indexOf(c)] ?? null
+    : null;
 
   const pickColor = (c: string) => {
     tg.haptic.select();
@@ -176,10 +180,20 @@ function ProductView({ p: product, preview }: { p: Product; preview?: boolean })
         {colors.length > 0 ? (
           <section className="option">
             <div className="option-label">Цвет: <b>{color || 'выберите'}</b></div>
-            <div className="swatches">
+            {/* Если у цветов свои фото — выбор по миниатюрам, как на маркетплейсах; иначе — кружки цвета */}
+            <div className={`swatches ${colorPhoto ? 'swatches-photo' : ''}`}>
               {colors.map((c) => {
                 const hex = colorHex(c, p.variants.find((v) => v.color === c)?.hex);
                 const out = p.variants.filter((v) => v.color === c).every((v) => v.stock === 0);
+                const thumb = colorPhoto?.(c);
+                if (colorPhoto) {
+                  return (
+                    <button key={c} className={`swatch-tile ${c === color ? 'is-active' : ''} ${out ? 'is-out' : ''}`} onClick={() => pickColor(c)} aria-label={c} title={c}>
+                      {thumb ? <Img id={thumb} alt="" /> : <span className="swatch-tile-color" style={{ background: hex ?? 'var(--surface-2)' }} />}
+                      <small>{c}</small>
+                    </button>
+                  );
+                }
                 return (
                   <button key={c} className={`swatch ${c === color ? 'is-active' : ''} ${out ? 'is-out' : ''}`} onClick={() => pickColor(c)} aria-label={c} title={c}>
                     {hex ? <span style={{ background: hex }} /> : <span className="swatch-text">{c.slice(0, 2)}</span>}
