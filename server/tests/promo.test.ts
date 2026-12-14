@@ -145,3 +145,47 @@ test('промокод: «действует до» — конец дня по �
   const irk = savePromo(db, null, { code: 'IRK', kind: 'fixed', value: 1, expiresAt: '2026-12-31' }, { timeZone: 'Asia/Irkutsk' });
   assert.equal(irk.expiresAt, '2026-12-31T15:59:59Z');
 });
+
+test('приветственный промокод: только на первый заказ; отменённые заказы не считаются', async () => {
+  const ctx = makeCtx();
+  const { socks } = seedShop(ctx);
+  const item = [{ variantId: socks.variants[0].id, qty: 1 }];
+  const welcome = savePromo(ctx.db, null, { code: 'WELCOME', kind: 'percent', value: 10, firstOrder: true });
+  assert.equal(welcome.firstOrder, true);
+
+  // Новый покупатель — код работает
+  const first = createOrder(ctx.db, orderBody(item, { promoCode: 'welcome' }), customer(1));
+  assert.equal(first.discount, 90);
+  // Второй заказ того же покупателя — уже нет, даже если первый был без кода
+  assert.throws(() => createOrder(ctx.db, orderBody(item, { promoCode: 'WELCOME' }), customer(1)), /только на первый заказ/);
+  createOrder(ctx.db, orderBody(item), customer(2));
+  assert.throws(() => createOrder(ctx.db, orderBody(item, { promoCode: 'WELCOME' }), customer(2)), /только на первый заказ/);
+
+  // Отменил единственный заказ — снова «новый» покупатель
+  const c3 = createOrder(ctx.db, orderBody(item), customer(3));
+  setOrderStatus(ctx.db, c3.id, 'cancelled');
+  const again = createOrder(ctx.db, orderBody(item, { promoCode: 'WELCOME' }), customer(3));
+  assert.equal(again.discount, 90);
+
+  // Вернуть отменённый первый заказ со скидкой нельзя, если после него появился другой
+  setOrderStatus(ctx.db, first.id, 'cancelled');
+  createOrder(ctx.db, orderBody(item), customer(1));
+  setOrderStatus(ctx.db, first.id, 'new'); // первый заказ всё ещё самый ранний — можно
+  const d = createOrder(ctx.db, orderBody(item), customer(4));
+  setOrderStatus(ctx.db, d.id, 'cancelled');
+  const e = createOrder(ctx.db, orderBody(item, { promoCode: 'WELCOME' }), customer(4));
+  setOrderStatus(ctx.db, e.id, 'cancelled');
+  setOrderStatus(ctx.db, d.id, 'new');
+  assert.throws(() => setOrderStatus(ctx.db, e.id, 'new'), new RegExp(`№${d.id}`));
+
+  // Проверка кода в корзине говорит то же самое
+  const s = await startServer(ctx);
+  try {
+    const check = await s.call('POST', '/api/promo/check', { auth: tma(2), body: { code: 'WELCOME', itemsTotal: 900 } });
+    assert.equal(check.status, 400);
+    assert.match(check.json.error, /первый заказ/);
+    assert.equal((await s.call('POST', '/api/promo/check', { auth: tma(99), body: { code: 'WELCOME', itemsTotal: 900 } })).status, 200);
+  } finally {
+    await s.close();
+  }
+});

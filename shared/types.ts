@@ -174,6 +174,8 @@ export interface PromoCode extends PromoPublic {
   maxUses: number | null;
   used: number;
   oncePerUser: boolean;
+  /** Только на первый заказ покупателя (приветственный код). Отменённые заказы не считаются */
+  firstOrder: boolean;
   expiresAt: string | null;
   active: boolean;
   createdAt: string;

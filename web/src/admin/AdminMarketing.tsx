@@ -25,6 +25,16 @@ export function AdminMarketing() {
 
 // ---------- Промокоды ----------
 
+/** Переключатель с подписью: что он делает, видно сразу, а не только экранному диктору */
+function SwitchRow({ title, hint, checked, disabled, onChange }: { title: string; hint: string; checked: boolean; disabled?: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <label className={`switch-row ${disabled ? 'is-disabled' : ''}`} onClick={(e) => { e.preventDefault(); if (!disabled) onChange(!checked); }}>
+      <span><b>{title}</b><small className="muted">{hint}</small></span>
+      <Switch checked={checked} onChange={(v) => !disabled && onChange(v)} label={title} />
+    </label>
+  );
+}
+
 interface PromoForm {
   code: string;
   kind: PromoKind;
@@ -33,15 +43,16 @@ interface PromoForm {
   maxUses: string;
   expiresAt: string;
   oncePerUser: boolean;
+  firstOrder: boolean;
   active: boolean;
 }
 
-const EMPTY: PromoForm = { code: '', kind: 'percent', value: '10', minTotal: '', maxUses: '', expiresAt: '', oncePerUser: false, active: true };
+const EMPTY: PromoForm = { code: '', kind: 'percent', value: '10', minTotal: '', maxUses: '', expiresAt: '', oncePerUser: false, firstOrder: false, active: true };
 
 function toForm(p: PromoCode): PromoForm {
   return {
     code: p.code, kind: p.kind, value: String(p.value), minTotal: p.minTotal ? String(p.minTotal) : '',
-    maxUses: p.maxUses ? String(p.maxUses) : '', expiresAt: p.expiresAt ? p.expiresAt.slice(0, 10) : '', oncePerUser: p.oncePerUser, active: p.active,
+    maxUses: p.maxUses ? String(p.maxUses) : '', expiresAt: p.expiresAt ? p.expiresAt.slice(0, 10) : '', oncePerUser: p.oncePerUser, firstOrder: p.firstOrder, active: p.active,
   };
 }
 
@@ -72,7 +83,7 @@ function Promos() {
         maxUses: f.maxUses ? Number(f.maxUses) : null,
         // Сервер считает «до конца этого дня» по часовому поясу магазина
         expiresAt: f.expiresAt || null,
-        oncePerUser: f.oncePerUser, active: f.active,
+        oncePerUser: f.oncePerUser || f.firstOrder, firstOrder: f.firstOrder, active: f.active,
       };
       if (editing.id) await api(`/api/admin/promos/${editing.id}`, { method: 'PUT', body });
       else await api('/api/admin/promos', { body });
@@ -124,18 +135,24 @@ function Promos() {
             </Field>
           </div>
           <div className="row-2">
-            <Field label="Заказ от, ₽" error={fe('minTotal')}>
+            <Field label="Заказ от, ₽" error={fe('minTotal')} hint="Пусто — на любую сумму">
               <input className="input" inputMode="numeric" value={editing.form.minTotal} onChange={(e) => set('minTotal', e.target.value.replace(/\D/g, ''))} placeholder="любой" />
             </Field>
-            <Field label="Сколько раз" error={fe('maxUses')}>
+            <Field label="Всего использований" error={fe('maxUses')} hint="На всех покупателей вместе">
               <input className="input" inputMode="numeric" value={editing.form.maxUses} onChange={(e) => set('maxUses', e.target.value.replace(/\D/g, ''))} placeholder="без лимита" />
             </Field>
           </div>
           <Field label="Действует до" error={fe('expiresAt')} hint="Пусто — бессрочно">
             <input className="input" type="date" value={editing.form.expiresAt} onChange={(e) => set('expiresAt', e.target.value)} />
           </Field>
-          <Switch checked={editing.form.oncePerUser} onChange={(v) => set('oncePerUser', v)} label="Один раз на покупателя" />
-          <Switch checked={editing.form.active} onChange={(v) => set('active', v)} label="Включён" />
+          <div className="promo-switches">
+            <SwitchRow title="Только на первый заказ" hint="Приветственный код: работает, если у покупателя ещё не было заказов"
+              checked={editing.form.firstOrder} onChange={(v) => set('firstOrder', v)} />
+            <SwitchRow title="Один раз на покупателя" hint={editing.form.firstOrder ? 'Первый заказ бывает один — значит, и код один раз' : 'Выключено — один покупатель может применять код в каждом заказе'}
+              checked={editing.form.oncePerUser || editing.form.firstOrder} disabled={editing.form.firstOrder} onChange={(v) => set('oncePerUser', v)} />
+            <SwitchRow title="Включён" hint="Выключенный код покупатели не смогут применить"
+              checked={editing.form.active} onChange={(v) => set('active', v)} />
+          </div>
           {err && !err.field ? <div className="alert alert-error">{err.message}</div> : null}
           <div className="form-actions">
             <Button onClick={save} loading={saving}>{editing.id ? 'Сохранить' : 'Создать'}</Button>
@@ -158,7 +175,7 @@ function Promos() {
                   <span className="promo-info">
                     <b>{promoLabel(p)}</b>
                     <small className="muted">
-                      {[p.minTotal ? `от ${formatPrice(p.minTotal)}` : '', p.expiresAt ? `до ${formatDate(p.expiresAt, false)}` : '', p.oncePerUser ? '1 раз на клиента' : '']
+                      {[p.minTotal ? `от ${formatPrice(p.minTotal)}` : '', p.expiresAt ? `до ${formatDate(p.expiresAt, false)}` : '', p.firstOrder ? 'на первый заказ' : p.oncePerUser ? '1 раз на клиента' : '']
                         .filter(Boolean).join(' · ') || 'без ограничений'}
                     </small>
                   </span>

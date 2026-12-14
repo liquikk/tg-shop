@@ -166,7 +166,8 @@ export function seedDemo(db: DB, now = new Date()): void {
     }
   });
   savePromo(db, null, { code: 'ЛЁН10', kind: 'percent', value: 10 });
-  savePromo(db, null, { code: 'ПРИВЕТ', kind: 'fixed', value: 300, minTotal: 3000, oncePerUser: true });
+  // Приветственный код: только на первый заказ
+  savePromo(db, null, { code: 'ПРИВЕТ', kind: 'fixed', value: 300, minTotal: 3000, oncePerUser: true, firstOrder: true });
 }
 
 const TABLES = ['order_events', 'order_items', 'orders', 'promo_codes', 'broadcasts', 'images', 'variants', 'products', 'categories', 'settings', 'outbox', 'bot_state', 'users'];

@@ -1,4 +1,5 @@
-// Промокоды: скидка в процентах или рублях, минимальная сумма, лимит использований, срок, «один раз на покупателя».
+// Промокоды: скидка в процентах или рублях, минимальная сумма, лимит использований, срок,
+// «один раз на покупателя» и «только на первый заказ».
 import type { PromoCode, PromoPublic } from '../../shared/types.ts';
 import { formatPrice } from '../../shared/money.ts';
 import { normalizePromo } from '../../shared/validate.ts';
@@ -7,13 +8,13 @@ import { tzOffsetMinutes } from './orders.ts';
 
 interface PromoRow {
   id: number; code: string; kind: 'percent' | 'fixed'; value: number; min_total: number; max_uses: number | null;
-  used: number; once_per_user: number; expires_at: string | null; active: number; created_at: string;
+  used: number; once_per_user: number; first_order: number; expires_at: string | null; active: number; created_at: string;
 }
 
 function toPromo(r: PromoRow): PromoCode {
   return {
     id: r.id, code: r.code, kind: r.kind, value: r.value, minTotal: r.min_total, maxUses: r.max_uses, used: r.used,
-    oncePerUser: !!r.once_per_user, expiresAt: r.expires_at, active: !!r.active, createdAt: r.created_at,
+    oncePerUser: !!r.once_per_user, firstOrder: !!r.first_order, expiresAt: r.expires_at, active: !!r.active, createdAt: r.created_at,
   };
 }
 
@@ -55,15 +56,15 @@ export function savePromo(db: DB, id: number | null, input: any, opts: { timeZon
     if (Number.isNaN(d.getTime())) throw new AppError(400, 'Неверная дата', 'expiresAt');
     expiresAt = d.toISOString().replace(/\.\d{3}Z$/, 'Z');
   }
-  const args = [code, kind, value, minTotal, maxUses, input?.oncePerUser ? 1 : 0, expiresAt, input?.active === false ? 0 : 1];
+  const args = [code, kind, value, minTotal, maxUses, input?.oncePerUser ? 1 : 0, input?.firstOrder ? 1 : 0, expiresAt, input?.active === false ? 0 : 1];
   try {
     if (id === null) {
-      const r = db.prepare(`INSERT INTO promo_codes (code, kind, value, min_total, max_uses, once_per_user, expires_at, active, created_by)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...args, opts.createdBy ?? null);
+      const r = db.prepare(`INSERT INTO promo_codes (code, kind, value, min_total, max_uses, once_per_user, first_order, expires_at, active, created_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...args, opts.createdBy ?? null);
       id = Number(r.lastInsertRowid);
     } else {
       const r = db.prepare(`UPDATE promo_codes SET code = ?, kind = ?, value = ?, min_total = ?, max_uses = ?, once_per_user = ?,
-        expires_at = ?, active = ? WHERE id = ?`).run(...args, id);
+        first_order = ?, expires_at = ?, active = ? WHERE id = ?`).run(...args, id);
       if (!r.changes) throw new AppError(404, 'Промокод не найден');
     }
   } catch (e) {
@@ -95,6 +96,10 @@ export function resolvePromo(db: DB, rawCode: string, opts: { itemsTotal?: numbe
       .get(opts.userId, p.id);
     if (usedBefore) throw new AppError(400, 'Вы уже использовали этот промокод', 'promoCode');
   }
+  if (p.firstOrder && opts.userId) {
+    const ordered = db.prepare("SELECT 1 FROM orders WHERE user_id = ? AND status != 'cancelled' LIMIT 1").get(opts.userId);
+    if (ordered) throw new AppError(400, 'Этот промокод — только на первый заказ', 'promoCode');
+  }
   if (opts.itemsTotal !== undefined && opts.itemsTotal < p.minTotal) {
     throw new AppError(400, `Промокод действует при заказе от ${formatPrice(p.minTotal)}`, 'promoCode');
   }
@@ -124,5 +129,12 @@ export function assertPromoRestorable(db: DB, orderId: number): void {
     const other = db.prepare("SELECT id FROM orders WHERE user_id = ? AND promo_id = ? AND status != 'cancelled' AND id != ? LIMIT 1")
       .get(o.user_id, p.id, orderId) as { id: number } | undefined;
     if (other) throw new AppError(409, `Покупатель уже использовал промокод ${p.code} в заказе №${other.id} — вернуть этот заказ нельзя`);
+  }
+  if (p.firstOrder && o.user_id) {
+    // Заказ перестал быть первым, если пока он был отменён, покупатель оформил другой
+    const earlier = db.prepare(`SELECT o2.id FROM orders o2, orders o1 WHERE o1.id = ? AND o2.user_id = o1.user_id AND o2.id != o1.id
+      AND o2.status != 'cancelled' AND (o2.created_at < o1.created_at OR (o2.created_at = o1.created_at AND o2.id < o1.id)) LIMIT 1`)
+      .get(orderId) as { id: number } | undefined;
+    if (earlier) throw new AppError(409, `Промокод ${p.code} — только на первый заказ, а у покупателя уже есть заказ №${earlier.id}. Вернуть этот заказ со скидкой нельзя`);
   }
 }

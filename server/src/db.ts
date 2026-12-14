@@ -171,7 +171,12 @@ const SCHEMA_V5 = `
 ALTER TABLE images ADD COLUMN color TEXT NOT NULL DEFAULT '';
 `;
 
-export const MIGRATIONS = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5];
+// v6: приветственный промокод — только на первый заказ покупателя
+const SCHEMA_V6 = `
+ALTER TABLE promo_codes ADD COLUMN first_order INTEGER NOT NULL DEFAULT 0;
+`;
+
+export const MIGRATIONS = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6];
 
 export function migrate(db: DB): void {
   const current = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
