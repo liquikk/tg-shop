@@ -237,7 +237,7 @@ export function buildApi(ctx: Ctx): Router {
     assertDemoAllowed(db, cfg, 'image');
     const data = await req.bytes(MAX_IMAGE_BYTES);
     assertDemoAllowed(db, cfg, 'image', { bytes: data.length });
-    const imageId = addImage(db, id(req.params.id), data);
+    const imageId = addImage(db, id(req.params.id), data, { color: req.query.get('color') ?? '' });
     return { status: 201, json: { id: imageId } };
   });
 

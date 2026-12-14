@@ -4,6 +4,7 @@ import type { AppConfig } from '../store.tsx';
 import { api } from '../api.ts';
 import { discountPercent, formatPrice } from '../../../shared/money.ts';
 import { colorHex } from '../colors.ts';
+import { photosForColor } from '../../../shared/photos.ts';
 import { navigate } from '../router.tsx';
 import { useStore } from '../store.tsx';
 import { tg } from '../tg.ts';
@@ -118,12 +119,13 @@ function ProductView({ p: product, preview }: { p: Product; preview?: boolean })
   const sale = discountPercent(p.price, p.oldPrice);
   const related = shop!.products.filter((x) => x.id !== p.id && x.categoryId === p.categoryId).slice(0, 4);
   const status = variant ? stockText(variant.stock) : null;
+  const shown = photosForColor(p.images, p.imageColors ?? [], color);
 
   const pickColor = (c: string) => {
     tg.haptic.select();
     setColor(c);
-    // В демо и у многих продавцов фото идут в том же порядке, что и цвета
-    if (p.images.length === colors.length) setPhoto(colors.indexOf(c));
+    // Галерея перестраивается под цвет — начинаем с первого его фото
+    setPhoto(0);
     if (size && p.variants.find((v) => v.color === c && v.size === size)?.stock === 0) setSize('');
   };
 
@@ -161,7 +163,8 @@ function ProductView({ p: product, preview }: { p: Product; preview?: boolean })
         <button className="icon-btn icon-btn-float" onClick={share} aria-label="Поделиться"><Icon name="share" /></button>
       </div>
       {preview ? <div className="preview-banner"><Icon name="eyeOff" size={18} /> Товар скрыт — покупатели его не видят</div> : null}
-      <Gallery images={p.images} title={p.title} index={Math.min(photo, Math.max(0, p.images.length - 1))} onIndex={setPhoto} />
+      {/* key: при смене цвета галерея собирается заново и встаёт на первое фото без анимации пролистывания */}
+      <Gallery key={shown.join(',')} images={shown} title={p.title} index={Math.min(photo, Math.max(0, shown.length - 1))} onIndex={setPhoto} />
 
       <div className="product-body">
         <div className="product-price-row">

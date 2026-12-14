@@ -49,6 +49,11 @@ export interface Product {
   badge: string | null;
   active: boolean;
   images: number[];
+  /**
+   * Цвет каждого фото — в том же порядке, что и images. Пустая строка: фото подходит ко всем цветам
+   * (общий вид, детали, размерная сетка). Выбрав цвет, покупатель видит сначала его фото.
+   */
+  imageColors: string[];
   variants: Variant[];
   createdAt: string;
 }
@@ -216,4 +221,6 @@ export interface ProductInput {
   badge: string | null;
   active: boolean;
   variants: { id?: number; size: string; color: string; hex?: string | null; stock: number | null }[];
+  /** Порядок уже загруженных фото и их цвета. Не передан — фото не меняются. */
+  photos?: { id: number; color: string }[];
 }

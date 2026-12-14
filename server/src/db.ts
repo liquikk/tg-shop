@@ -166,7 +166,12 @@ const SCHEMA_V4 = `
 ALTER TABLE variants ADD COLUMN hex TEXT;
 `;
 
-export const MIGRATIONS = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
+// v5: фото можно привязать к цвету товара — покупатель, выбрав цвет, видит именно его фото
+const SCHEMA_V5 = `
+ALTER TABLE images ADD COLUMN color TEXT NOT NULL DEFAULT '';
+`;
+
+export const MIGRATIONS = [SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5];
 
 export function migrate(db: DB): void {
   const current = (db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;

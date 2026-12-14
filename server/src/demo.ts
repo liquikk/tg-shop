@@ -3,6 +3,7 @@ import type { OrderStatus } from '../../shared/types.ts';
 import { DEMO_CUSTOMER } from './auth.ts';
 import { tx, type DB } from './db.ts';
 import { artSvg, type ArtKind } from './art.ts';
+import { insertImage } from './images.ts';
 import { saveCategories, saveProduct, saveSettings } from './shop.ts';
 import { savePromo } from './promos.ts';
 
@@ -116,7 +117,8 @@ export function seedDemo(db: DB, now = new Date()): void {
     });
     p.colors.forEach((color, ci) => {
       const svg = artSvg(p.kind, COLORS[color], BGS[(ci + p.cat) % BGS.length], p.accent);
-      db.prepare('INSERT INTO images (product_id, sort, mime, data) VALUES (?, ?, ?, ?)').run(saved.id, ci, 'image/svg+xml', new TextEncoder().encode(svg));
+      // Фото привязаны к цвету: выбрав цвет, покупатель увидит именно его
+      insertImage(db, { productId: saved.id, sort: ci, mime: 'image/svg+xml', data: new TextEncoder().encode(svg), color: p.colors.length > 1 ? color : '' });
     });
     return saved;
   });

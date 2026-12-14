@@ -1,3 +1,4 @@
+import { photosForColor } from '../../shared/photos.ts';
 // Цвет кружка-образца по названию цвета. Неизвестные названия показываются нейтральным кружком.
 const MAP: Record<string, string> = {
   'белый': '#f7f5f0', 'молочный': '#ece3d3', 'бежевый': '#dccbb0', 'натуральный': '#d8cbb3', 'кремовый': '#f1e6cf', 'песочный': '#d9c29b',
@@ -35,13 +36,8 @@ export function nearestName(hex: string): string {
   return best.name;
 }
 
-/**
- * Фото для выбранного варианта: если фото столько же, сколько цветов,
- * считаем, что они идут в том же порядке (так продавцы обычно и загружают).
- */
-export function variantImage(p: { images: number[]; variants: { color: string }[] } | null | undefined, color: string | undefined): number | null {
+/** Фото для позиции корзины: первое фото выбранного цвета (правило — в shared/photos.ts). */
+export function variantImage(p: { images: number[]; imageColors?: string[] } | null | undefined, color: string | undefined): number | null {
   if (!p || !p.images.length) return null;
-  const colors = [...new Set(p.variants.map((v) => v.color).filter(Boolean))];
-  const i = color ? colors.indexOf(color) : -1;
-  return p.images.length === colors.length && i >= 0 ? p.images[i] : p.images[0];
+  return photosForColor(p.images, p.imageColors ?? [], color)[0] ?? null;
 }

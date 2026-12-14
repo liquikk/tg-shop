@@ -14,7 +14,35 @@ export function sniffImage(buf: Uint8Array): 'image/jpeg' | 'image/png' | 'image
   return null;
 }
 
-export function addImage(db: DB, productId: number, data: Uint8Array, opts: { trusted?: boolean; mime?: string } = {}): number {
+/** Самый маленький и самый большой id фото (большой — с запасом до предела, который принимает API). */
+const ID_MIN = 1_000_000_000;
+const ID_MAX = 2 ** 31 - 1;
+
+/**
+ * Фото отдаются с «вечным» кешем, поэтому id нового фото не должен совпасть ни с одним прежним:
+ * иначе браузер покажет старую картинку из кеша. Последовательные id для этого не годятся —
+ * SQLite повторяет их после удаления последнего фото, а база демо пересоздаётся при каждом
+ * перезапуске. Поэтому id выбирается случайно из миллиарда с лишним значений.
+ */
+export function insertImage(db: DB, row: { productId: number; sort: number; mime: string; data: Uint8Array; color?: string }): number {
+  const taken = db.prepare('SELECT 1 FROM images WHERE id = ?');
+  for (;;) {
+    const id = ID_MIN + Math.floor(Math.random() * (ID_MAX - ID_MIN));
+    if (taken.get(id)) continue;
+    db.prepare('INSERT INTO images (id, product_id, sort, mime, data, color) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, row.productId, row.sort, row.mime, row.data, row.color ?? '');
+    return id;
+  }
+}
+
+/** Цвет, к которому можно привязать фото: один из цветов товара, иначе — «ко всем цветам». */
+export function photoColor(db: DB, productId: number, color: unknown): string {
+  if (typeof color !== 'string' || !color.trim()) return '';
+  const c = color.trim();
+  return db.prepare("SELECT 1 FROM variants WHERE product_id = ? AND deleted = 0 AND color = ? AND color <> ''").get(productId, c) ? c : '';
+}
+
+export function addImage(db: DB, productId: number, data: Uint8Array, opts: { trusted?: boolean; mime?: string; color?: string } = {}): number {
   if (data.length > MAX_IMAGE_BYTES) throw new AppError(413, 'Фото больше 5 МБ');
   const mime = opts.trusted && opts.mime ? opts.mime : sniffImage(data);
   if (!mime) throw new AppError(415, 'Нужно фото в формате JPG, PNG или WebP');
@@ -23,8 +51,7 @@ export function addImage(db: DB, productId: number, data: Uint8Array, opts: { tr
     const { n, maxSort } = db.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(sort), -1) AS maxSort FROM images WHERE product_id = ?')
       .get(productId) as { n: number; maxSort: number };
     if (n >= MAX_IMAGES_PER_PRODUCT) throw new AppError(400, `Не больше ${MAX_IMAGES_PER_PRODUCT} фото у товара`);
-    const r = db.prepare('INSERT INTO images (product_id, sort, mime, data) VALUES (?, ?, ?, ?)').run(productId, maxSort + 1, mime, data);
-    return Number(r.lastInsertRowid);
+    return insertImage(db, { productId, sort: maxSort + 1, mime, data, color: photoColor(db, productId, opts.color) });
   });
 }
 

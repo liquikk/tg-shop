@@ -2,6 +2,7 @@
 import type { Category, DeliveryOption, Product, ProductInput, ShopData, ShopSettings, Variant } from '../../shared/types.ts';
 import { ONLINE_PAYMENT } from '../../shared/types.ts';
 import { AppError, tx, type DB } from './db.ts';
+import { photoColor } from './images.ts';
 
 export const DEFAULT_SETTINGS: ShopSettings = {
   name: 'Мой магазин',
@@ -135,8 +136,8 @@ function hydrate(db: DB, rows: ProductRow[]): Product[] {
   const marks = ids.map(() => '?').join(',');
   const variants = db.prepare(`SELECT id, product_id, size, color, hex, stock FROM variants WHERE deleted = 0 AND product_id IN (${marks}) ORDER BY sort, id`)
     .all(...ids) as unknown as (Variant & { product_id: number })[];
-  const images = db.prepare(`SELECT id, product_id FROM images WHERE product_id IN (${marks}) ORDER BY sort, id`)
-    .all(...ids) as unknown as { id: number; product_id: number }[];
+  const images = db.prepare(`SELECT id, product_id, color FROM images WHERE product_id IN (${marks}) ORDER BY sort, id`)
+    .all(...ids) as unknown as { id: number; product_id: number; color: string }[];
   return rows.map((r) => ({
     id: r.id,
     title: r.title,
@@ -148,6 +149,7 @@ function hydrate(db: DB, rows: ProductRow[]): Product[] {
     active: !!r.active,
     createdAt: r.created_at,
     images: images.filter((i) => i.product_id === r.id).map((i) => i.id),
+    imageColors: images.filter((i) => i.product_id === r.id).map((i) => i.color),
     variants: variants.filter((v) => v.product_id === r.id).map(({ id, size, color, hex, stock }) => ({ id, size, color, hex: hex ?? null, stock })),
   }));
 }
@@ -226,6 +228,15 @@ export function saveProduct(db: DB, id: number | null, input: Partial<ProductInp
     });
     // Удалённые варианты помечаются, а не стираются: на них ссылаются старые заказы
     for (const vid of existing) if (!keep.has(vid)) db.prepare('UPDATE variants SET deleted = 1 WHERE id = ?').run(vid);
+    // Порядок и цвета фото. Чужие фото не трогаются: условие product_id
+    if (Array.isArray(input.photos)) {
+      input.photos.slice(0, 20).forEach((ph: any, i) => {
+        db.prepare('UPDATE images SET sort = ?, color = ? WHERE id = ? AND product_id = ?').run(i, photoColor(db, productId!, ph?.color), Number(ph?.id) || 0, productId);
+      });
+    }
+    // Цвет убрали или переименовали — его фото становятся общими, а не пропадают
+    db.prepare(`UPDATE images SET color = '' WHERE product_id = ? AND color <> ''
+      AND color NOT IN (SELECT color FROM variants WHERE product_id = ? AND deleted = 0)`).run(productId, productId);
     return getProduct(db, productId!)!;
   });
 }

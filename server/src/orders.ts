@@ -3,6 +3,7 @@ import type { Me, Order, OrderEvent, OrderEventKind, OrderInput, OrderItem, Orde
 import { ONLINE_PAYMENT, ORDER_STATUSES, STATUS_FLOW } from '../../shared/types.ts';
 import { formatPrice, orderTotals } from '../../shared/money.ts';
 import { validateOrderInput } from '../../shared/validate.ts';
+import { photosForColor } from '../../shared/photos.ts';
 import { AppError, nowIso, tx, type DB } from './db.ts';
 import { assertPromoRestorable, bumpPromoUse, resolvePromo, toPublic } from './promos.ts';
 import { scopeSql } from './access.ts';
@@ -67,19 +68,16 @@ function hydrate(db: DB, rows: OrderRow[]): Order[] {
   }));
 }
 
-/** Фото позиции заказа: того же цвета, если фото загружены по цветам (как в карточке товара). */
+/** Фото позиции заказа: того же цвета, если продавец привязал фото к цветам (как в карточке товара). */
 function itemImageResolver(db: DB, productIds: number[]) {
   if (!productIds.length) return () => null;
   const marks = productIds.map(() => '?').join(',');
-  const images = db.prepare(`SELECT id, product_id FROM images WHERE product_id IN (${marks}) ORDER BY sort, id`).all(...productIds) as { id: number; product_id: number }[];
-  const variants = db.prepare(`SELECT product_id, color FROM variants WHERE deleted = 0 AND product_id IN (${marks}) ORDER BY sort, id`).all(...productIds) as { product_id: number; color: string }[];
+  const images = db.prepare(`SELECT id, product_id, color FROM images WHERE product_id IN (${marks}) ORDER BY sort, id`)
+    .all(...productIds) as { id: number; product_id: number; color: string }[];
   return (productId: number | null, color: string): number | null => {
     if (!productId) return null;
-    const imgs = images.filter((i) => i.product_id === productId).map((i) => i.id);
-    if (!imgs.length) return null;
-    const colors = [...new Set(variants.filter((v) => v.product_id === productId).map((v) => v.color).filter(Boolean))];
-    const idx = colors.indexOf(color);
-    return imgs.length === colors.length && idx >= 0 ? imgs[idx] : imgs[0];
+    const own = images.filter((i) => i.product_id === productId);
+    return photosForColor(own.map((i) => i.id), own.map((i) => i.color), color)[0] ?? null;
   };
 }
 

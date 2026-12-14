@@ -26,6 +26,8 @@ interface Photo {
   blob?: Blob;
   preview?: string;
   uploading?: boolean;
+  /** Цвет товара, к которому относится фото; пусто — ко всем цветам */
+  color: string;
 }
 
 let keySeq = 0;
@@ -70,7 +72,7 @@ export function ProductEditor({ id }: { id: number | null }) {
     setVariants(p.variants.map((v) => ({ key: k(), id: v.id, size: v.size, color: v.color, hex: v.hex, stock: v.stock === null ? '' : String(v.stock) })));
     // Цвета товара — сразу в генератор, чтобы добавить размер было просто
     setGenColors([...new Map(p.variants.filter((v) => v.color).map((v) => [v.color, { name: v.color, hex: v.hex }])).values()]);
-    setPhotos(p.images.map((imgId) => ({ key: k(), id: imgId })));
+    setPhotos(p.images.map((imgId, i) => ({ key: k(), id: imgId, color: p.imageColors?.[i] ?? '' })));
     setDirty(false);
   };
 
@@ -99,14 +101,14 @@ export function ProductEditor({ id }: { id: number | null }) {
     for (const file of list) {
       const key = k();
       const preview = URL.createObjectURL(file);
-      setPhotos((ps) => [...ps, { key, preview, uploading: id !== null }]);
+      setPhotos((ps) => [...ps, { key, preview, uploading: id !== null, color: '' }]);
       try {
         const blob = await resizeImage(file);
         if (id === null) {
           setPhotos((ps) => ps.map((p) => (p.key === key ? { ...p, blob } : p)));
         } else {
           const res = await api<{ id: number }>(`/api/admin/products/${id}/images`, { method: 'POST', raw: blob });
-          setPhotos((ps) => ps.map((p) => (p.key === key ? { key, id: res.id } : p)));
+          setPhotos((ps) => ps.map((p) => (p.key === key ? { key, id: res.id, color: p.color } : p)));
           URL.revokeObjectURL(preview);
         }
         touch();
@@ -168,6 +170,14 @@ export function ProductEditor({ id }: { id: number | null }) {
     touch();
   };
 
+  /** Цвета, к которым можно привязать фото, — из вариантов, как они сейчас заполнены */
+  const photoColors = [...new Map(variants.filter((v) => v.color.trim()).map((v) => [v.color.trim(), v.hex])).entries()];
+  const setPhotoColor = (key: string, color: string) => {
+    setPhotos((ps) => ps.map((p) => (p.key === key ? { ...p, color } : p)));
+    tg.haptic.select();
+    touch();
+  };
+
   const hasOptions = variants.length > 1 || variants.some((v) => v.size || v.color);
 
   // ----- Сохранение -----
@@ -192,13 +202,14 @@ export function ProductEditor({ id }: { id: number | null }) {
       badge: badge.trim() || null,
       active,
       variants: variants.map((v) => ({ id: v.id, size: v.size.trim(), color: v.color.trim(), hex: v.color.trim() ? v.hex : null, stock: v.stock.trim() === '' ? null : Number(v.stock) })),
+      photos: photos.filter((ph) => ph.id).map((ph) => ({ id: ph.id!, color: ph.color })),
     };
     setSaving(true);
     try {
       if (id === null) {
         const created = await api<Product>('/api/admin/products', { body });
         for (const ph of photos) {
-          if (ph.blob) await api(`/api/admin/products/${created.id}/images`, { method: 'POST', raw: ph.blob });
+          if (ph.blob) await api(`/api/admin/products/${created.id}/images?color=${encodeURIComponent(ph.color)}`, { method: 'POST', raw: ph.blob });
         }
         setDirty(false);
         tg.haptic.success();
@@ -248,18 +259,34 @@ export function ProductEditor({ id }: { id: number | null }) {
       <section className="form-section">
         <h2>Фото <span className="muted">{photos.length}/10</span></h2>
         <div className="photo-grid">
-          {photos.map((ph, i) => (
-            <div key={ph.key} className="photo">
-              <img src={ph.preview ?? imageUrl(ph.id!)} alt="" />
-              {ph.uploading ? <div className="photo-loading"><Spinner /></div> : null}
-              {i === 0 ? <span className="photo-main">Обложка</span> : null}
-              <div className="photo-tools">
-                <button onClick={() => movePhoto(i, -1)} disabled={i === 0} aria-label="Левее"><Icon name="left" size={16} /></button>
-                <button onClick={() => removePhoto(ph)} aria-label="Удалить"><Icon name="trash" size={16} /></button>
-                <button onClick={() => movePhoto(i, 1)} disabled={i === photos.length - 1} aria-label="Правее"><Icon name="right" size={16} /></button>
+          {photos.map((ph, i) => {
+            const linked = photoColors.find(([c]) => c === ph.color);
+            return (
+              <div key={ph.key} className="photo-cell">
+                <div className="photo">
+                  <img src={ph.preview ?? imageUrl(ph.id!)} alt="" />
+                  {ph.uploading ? <div className="photo-loading"><Spinner /></div> : null}
+                  {i === 0 ? <span className="photo-main">Обложка</span> : null}
+                  <div className="photo-tools">
+                    <button onClick={() => movePhoto(i, -1)} disabled={i === 0} aria-label="Левее"><Icon name="left" size={16} /></button>
+                    <button onClick={() => removePhoto(ph)} aria-label="Удалить"><Icon name="trash" size={16} /></button>
+                    <button onClick={() => movePhoto(i, 1)} disabled={i === photos.length - 1} aria-label="Правее"><Icon name="right" size={16} /></button>
+                  </div>
+                </div>
+                {photoColors.length ? (
+                  <label className={`photo-color ${linked ? 'is-set' : ''}`}>
+                    {linked ? <span className="dot" style={{ background: colorHex(linked[0], linked[1]) ?? 'transparent' }} /> : null}
+                    <span className="photo-color-name">{linked ? linked[0] : 'Все цвета'}</span>
+                    <Icon name="down" size={14} />
+                    <select value={linked ? ph.color : ''} onChange={(e) => setPhotoColor(ph.key, e.target.value)} aria-label={`Цвет фото ${i + 1}`}>
+                      <option value="">Все цвета</option>
+                      {photoColors.map(([c]) => <option key={c} value={c}>{c}</option>)}
+                    </select>
+                  </label>
+                ) : null}
               </div>
-            </div>
-          ))}
+            );
+          })}
           {photos.length < 10 ? (
             <button className="photo photo-add" onClick={() => fileRef.current?.click()}>
               <Icon name="plus" size={26} />
@@ -268,6 +295,9 @@ export function ProductEditor({ id }: { id: number | null }) {
           ) : null}
         </div>
         <input ref={fileRef} type="file" accept="image/*" multiple hidden onChange={(e) => addFiles(e.target.files)} />
+        {photoColors.length && photos.length ? (
+          <p className="muted small photo-hint">Укажите под фото, какого оно цвета: выбрав цвет, покупатель увидит его фото. «Все цвета» — общие фото, они показываются всегда.</p>
+        ) : null}
       </section>
 
       <section className="form-section">
