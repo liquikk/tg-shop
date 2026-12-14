@@ -33,6 +33,8 @@ export interface Variant {
   id: number;
   size: string;
   color: string;
+  /** Цвет образца (#rrggbb); null — по названию цвета или без образца */
+  hex: string | null;
   /** null — без учёта остатков (делается под заказ) */
   stock: number | null;
 }
@@ -213,5 +215,5 @@ export interface ProductInput {
   oldPrice: number | null;
   badge: string | null;
   active: boolean;
-  variants: { id?: number; size: string; color: string; stock: number | null }[];
+  variants: { id?: number; size: string; color: string; hex?: string | null; stock: number | null }[];
 }

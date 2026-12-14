@@ -9,8 +9,30 @@ const MAP: Record<string, string> = {
   'коричневый': '#6b4a35', 'шоколад': '#4e3427', 'карамель': '#b9773d', 'капучино': '#a68670',
 };
 
-export function colorHex(name: string): string | null {
-  return MAP[name.trim().toLowerCase()] ?? null;
+export function colorHex(name: string, hex?: string | null): string | null {
+  return hex || MAP[name.trim().toLowerCase()] || null;
+}
+
+/** Палитра для выбора цвета в редакторе товара: самые частые цвета одежды и аксессуаров */
+export const PALETTE: { name: string; hex: string }[] = [
+  'Белый', 'Молочный', 'Бежевый', 'Песочный', 'Меланж', 'Серый', 'Графит', 'Чёрный',
+  'Красный', 'Бордовый', 'Терракота', 'Оранжевый', 'Горчичный', 'Жёлтый', 'Карамель', 'Коричневый',
+  'Шалфей', 'Мятный', 'Оливковый', 'Зелёный', 'Голубой', 'Синий', 'Тёмно-синий', 'Бирюзовый',
+  'Пудровый', 'Розовый', 'Пыльная роза', 'Лавандовый', 'Сиреневый', 'Фиолетовый', 'Хаки', 'Капучино',
+].map((name) => ({ name, hex: MAP[name.toLowerCase()] }));
+
+/** Ближайший цвет палитры — чтобы предложить название для своего цвета */
+export function nearestName(hex: string): string {
+  const rgb = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+  const [r, g, b] = rgb(hex);
+  let best = PALETTE[0];
+  let bestD = Infinity;
+  for (const c of PALETTE) {
+    const [r2, g2, b2] = rgb(c.hex);
+    const d = (r - r2) ** 2 * 0.3 + (g - g2) ** 2 * 0.59 + (b - b2) ** 2 * 0.11;
+    if (d < bestD) { bestD = d; best = c; }
+  }
+  return best.name;
 }
 
 /**

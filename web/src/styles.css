@@ -602,3 +602,29 @@ select.input { appearance: none; background-image: linear-gradient(45deg, transp
 .demo-note { font-size: 13.5px; }
 code { font-size: 0.92em; padding: 1px 5px; border-radius: 6px; background: var(--surface-2); }
 .promo-applied .promo-applied-title { display: block; flex: none; }
+
+/* ---------- Выбор цвета ---------- */
+.color-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.color-chip { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 6px 0 10px; border-radius: 17px; background: var(--surface-2); font-size: 14px; border: 0; color: var(--text); font: inherit; }
+.color-chip button { border: 0; background: none; color: var(--hint); display: grid; padding: 4px; cursor: pointer; }
+.color-chip-add { padding: 0 12px; color: var(--accent); font-weight: 600; cursor: pointer; box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 40%, transparent); background: transparent; }
+.dot { width: 16px; height: 16px; border-radius: 50%; flex: none; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15); display: inline-block; }
+.color-cell { display: flex; align-items: center; gap: 6px; text-align: left; cursor: pointer; overflow: hidden; white-space: nowrap; }
+.color-cell span:last-child { overflow: hidden; text-overflow: ellipsis; }
+
+.sheet-backdrop { position: fixed; inset: 0; z-index: 100; background: rgba(0, 0, 0, 0.4); display: flex; align-items: flex-end; justify-content: center; animation: fade-in 0.15s; }
+.phone .sheet-backdrop { position: absolute; }
+.sheet { width: 100%; max-width: 520px; max-height: 90%; overflow: auto; background: var(--bg); border-radius: 20px 20px 0 0; padding: 14px 16px calc(16px + env(safe-area-inset-bottom)); animation: sheet-up 0.22s var(--ease); }
+.sheet-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.sheet-head h2 { font-size: 18px; }
+.sheet-actions { display: grid; gap: 6px; margin-top: 12px; }
+@keyframes sheet-up { from { transform: translateY(40px); opacity: 0; } }
+@keyframes fade-in { from { opacity: 0; } }
+.palette { display: grid; grid-template-columns: repeat(auto-fill, minmax(38px, 1fr)); gap: 8px; }
+.palette-swatch { aspect-ratio: 1; border-radius: 50%; border: 0; cursor: pointer; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15); position: relative; }
+.palette-swatch.is-active { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent); }
+.palette-custom { display: grid; place-items: center; color: var(--hint); background: conic-gradient(#e44, #ec4, #4c6, #4ae, #84e, #e4a, #e44); }
+.palette-custom svg { color: #fff; filter: drop-shadow(0 0 2px rgba(0,0,0,.5)); pointer-events: none; }
+.palette-custom input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+.picked { display: flex; gap: 10px; align-items: center; margin: 14px 0 6px; }
+.picked-dot { width: 40px; height: 40px; border-radius: 50%; flex: none; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15); }

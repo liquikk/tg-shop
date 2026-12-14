@@ -2,7 +2,7 @@
 import type { Me, Order, OrderStatus } from '../../shared/types.ts';
 import { ONLINE_PAYMENT, ORDER_STATUSES, STATUS_LABELS } from '../../shared/types.ts';
 import { assertDemoAllowed, assertDemoOwner, canSeeOrder, claimCreated, hiddenFromMe, imageProduct, orderScope } from './access.ts';
-import { authenticate, listAdmins, revokeAdmin } from './auth.ts';
+import { authenticate, DEMO_CUSTOMER, listAdmins, revokeAdmin } from './auth.ts';
 import { broadcastInfo, sendBroadcast } from './broadcast.ts';
 import { AppError } from './db.ts';
 import { onOrderCreated, onStatusChanged, type Ctx } from './events.ts';
@@ -121,12 +121,19 @@ export function buildApi(ctx: Ctx): Router {
     return { status: 201, json: forCustomer(order) };
   });
 
-  r.get('/api/orders/my', (req) => ({ json: listOrders(db, { userId: user(req).id, limit: 50 }).map(forCustomer) }));
+  // В демо в браузере к своим заказам добавляются заранее подготовленные — чтобы было что посмотреть
+  const showsDemoOrders = (me: Me) => cfg.demo && me.demo && me.id !== DEMO_CUSTOMER.id;
+  r.get('/api/orders/my', (req) => {
+    const me = user(req);
+    const own = listOrders(db, { userId: me.id, limit: 50 });
+    const extra = showsDemoOrders(me) ? listOrders(db, { userId: DEMO_CUSTOMER.id, limit: 10 }) : [];
+    return { json: [...own, ...extra].map(forCustomer) };
+  });
 
   const myOrder = (req: Req): { me: Me; order: Order } => {
     const me = user(req);
     const order = getOrder(db, id(req.params.id));
-    if (!order || order.userId !== me.id) throw new AppError(404, 'Заказ не найден');
+    if (!order || (order.userId !== me.id && !(showsDemoOrders(me) && order.userId === DEMO_CUSTOMER.id))) throw new AppError(404, 'Заказ не найден');
     return { me, order };
   };
 

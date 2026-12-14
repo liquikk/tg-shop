@@ -171,3 +171,32 @@ test('на широком экране демо открывается в рам
   expect(box!.width).toBeLessThan(500);
   await page.close();
 });
+
+test('продавец выбирает цвет из палитры, покупатель видит образец цвета', async ({ page }) => {
+  await asRole(page, 'Продавец');
+  await page.goto('/#/admin/products/new');
+  await page.getByPlaceholder('Например: Свитер из мериноса').fill('Шарф с палитрой');
+  await page.getByPlaceholder('3490').fill('1900');
+  // Два цвета: из палитры и с поправленным названием
+  await page.getByRole('button', { name: 'Цвет', exact: true }).click();
+  await page.getByRole('button', { name: 'Шалфей' }).click();
+  await page.getByRole('button', { name: 'Готово' }).click();
+  await page.getByRole('button', { name: 'Цвет', exact: true }).click();
+  await page.getByRole('button', { name: 'Пыльная роза' }).click();
+  await page.getByPlaceholder('Название цвета для покупателя').fill('Розовый закат');
+  await page.getByRole('button', { name: 'Готово' }).click();
+  await expect(page.locator('.color-chip', { hasText: 'Розовый закат' })).toBeVisible();
+  await page.getByPlaceholder('S, M, L').fill('S, M');
+  await page.getByRole('button', { name: 'Создать варианты' }).click();
+  await expect(page.locator('.variant-row')).toHaveCount(4);
+  await mainButton(page).click();
+  await expect(page.locator('.toast', { hasText: 'Товар добавлен' })).toBeVisible();
+  await expect(page).toHaveURL(/products\/\d+/);
+  const id = page.url().match(/products\/(\d+)/)![1];
+
+  await page.goto(`/#/p/${id}`);
+  const swatch = page.getByRole('button', { name: 'Розовый закат' }).locator('span');
+  await expect(swatch).toHaveCSS('background-color', 'rgb(217, 165, 160)');
+  await page.getByRole('button', { name: 'Розовый закат' }).click();
+  await expect(page.locator('.option-label').first()).toContainText('Розовый закат');
+});

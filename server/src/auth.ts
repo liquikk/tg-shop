@@ -48,6 +48,12 @@ export function signInitData(fields: Record<string, string>, botToken: string): 
 export const DEMO_CUSTOMER: TgUser = { id: 1001, first_name: 'Анна', last_name: 'Демо', username: 'demo_customer' };
 export const DEMO_SELLER: TgUser = { id: 1002, first_name: 'Мария', last_name: 'Продавец', username: 'demo_seller' };
 
+/** Числовой id анонимного посетителя демо по метке браузера — за пределами id Telegram */
+export function browserVisitorId(token: string): number {
+  const h = crypto.createHash('sha256').update(token).digest();
+  return 8_000_000_000_000_000 + (h.readUInt32BE(0) % 1_000_000) * 1_000_000 + (h.readUInt32BE(4) % 1_000_000);
+}
+
 export function upsertUser(db: DB, u: TgUser): void {
   db.prepare(`INSERT INTO users (tg_id, first_name, last_name, username, last_seen) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(tg_id) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name,
@@ -86,8 +92,17 @@ export function authenticate(db: DB, cfg: Config, header: string | undefined): M
   if (scheme === 'tma') {
     user = verifyInitData(value, cfg.botToken, cfg.initDataMaxAge);
   } else if (scheme === 'demo' && cfg.demo) {
-    user = value === 'seller' ? DEMO_SELLER : DEMO_CUSTOMER;
+    // «demo <роль> <метка браузера>»: у каждого браузера свой анонимный посетитель,
+    // иначе имя и телефон, введённые одним посетителем, увидели бы другие
+    const [role, token] = value.split(' ');
+    const base = role === 'seller' ? DEMO_SELLER : DEMO_CUSTOMER;
+    user = token && /^[a-z0-9]{12,40}$/.test(token) ? { ...base, id: browserVisitorId(token), username: undefined } : base;
     demo = true;
+    if (user.id !== base.id) {
+      upsertUser(db, user);
+      const me = { id: user.id, firstName: user.first_name, lastName: user.last_name || '', username: null, isAdmin: role === 'seller', demo };
+      return me;
+    }
   }
   if (!user) return null;
   upsertUser(db, user);

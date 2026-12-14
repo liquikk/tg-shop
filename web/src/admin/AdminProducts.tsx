@@ -19,7 +19,7 @@ export function stockSummary(p: Product): { text: string; tone: string } {
 }
 
 export function AdminProducts() {
-  const { shop, reloadShop, toast } = useStore();
+  const { shop, reloadShop, toast, demo } = useStore();
   const { data, error, setData } = useApi<Product[]>('/api/admin/products');
   const [q, setQ] = useState('');
   const list = useMemo(() => (data ?? []).filter((p) => !q || p.title.toLowerCase().includes(q.toLowerCase())), [data, q]);
@@ -48,6 +48,12 @@ export function AdminProducts() {
         <Icon name="search" size={19} />
         <input type="search" placeholder="Найти товар" value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
+      {demo ? (
+        <div className="alert demo-note">
+          Демо-витрина общая для всех посетителей, поэтому новые товары здесь видны только вам — тому же аккаунту Telegram
+          (в браузере — только в этом браузере). В настоящем магазине товар сразу появляется у всех.
+        </div>
+      ) : null}
       <p className="tip"><Icon name="sparkle" size={16} /> Товар можно добавить и из чата: отправьте боту команду /add и фото.</p>
       {error ? <Empty icon="info" title="Не удалось загрузить" text={error} /> : !data ? <Loading /> : !list.length ? (
         <Empty icon="grid" title={q ? 'Ничего не нашлось' : 'Товаров пока нет'} />

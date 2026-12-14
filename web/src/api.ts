@@ -26,9 +26,19 @@ export function getDemoRole() {
   return demoRole;
 }
 
+/** Анонимная метка этого браузера в демо: свои заказы и товары не смешиваются с чужими */
+function browserToken(): string {
+  let t = localStorage.getItem('demoVisitor');
+  if (!t || !/^[a-z0-9]{12,40}$/.test(t)) {
+    t = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(36).padStart(2, '0')).join('').slice(0, 20);
+    localStorage.setItem('demoVisitor', t);
+  }
+  return t;
+}
+
 function authHeader(): Record<string, string> {
   if (inTelegram) return { Authorization: `tma ${tg.initData()}` };
-  if (demoEnabled) return { Authorization: `demo ${demoRole}` };
+  if (demoEnabled) return { Authorization: `demo ${demoRole} ${browserToken()}` };
   return {};
 }
 

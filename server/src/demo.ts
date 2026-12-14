@@ -105,10 +105,10 @@ export function seedDemo(db: DB, now = new Date()): void {
   ]);
 
   const products = [...PRODUCTS].reverse().map((p) => {
-    const variants: { size: string; color: string; stock: number | null }[] = [];
+    const variants: { size: string; color: string; hex: string | null; stock: number | null }[] = [];
     let i = 0;
     for (const color of p.colors.length > 1 ? p.colors : ['']) {
-      for (const size of p.sizes.length ? p.sizes : ['']) variants.push({ size, color, stock: p.stock(size, color, i++) });
+      for (const size of p.sizes.length ? p.sizes : ['']) variants.push({ size, color, hex: color ? COLORS[color] ?? null : null, stock: p.stock(size, color, i++) });
     }
     const saved = saveProduct(db, null, {
       title: p.title, description: p.description, categoryId: cats[p.cat].id, price: p.price, oldPrice: p.oldPrice ?? null,

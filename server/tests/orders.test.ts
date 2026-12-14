@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Me } from '../../shared/types.ts';
 import { createOrder, getStats, setOrderStatus } from '../src/orders.ts';
-import { getProduct } from '../src/shop.ts';
+import { getProduct, saveProduct } from '../src/shop.ts';
 import { makeCtx, orderBody, seedShop } from './helpers.ts';
 
 const me: Me = { id: 42, firstName: 'Анна', lastName: '', username: 'anna', isAdmin: false, demo: false };
@@ -135,4 +135,17 @@ test('«сегодня» в статистике считается по час�
   assert.equal(getStats(ctx.db, now, 'Asia/Irkutsk').today.orders, 1);
   assert.equal(getStats(ctx.db, now, 'Asia/Irkutsk').byDay[13].date, '2026-06-01');
   assert.equal(getStats(ctx.db, now, 'UTC').today.orders, 0);
+});
+
+test('цвет варианта: код из палитры сохраняется, неверный — отбрасывается', () => {
+  const ctx = makeCtx();
+  const p = saveProduct(ctx.db, null, {
+    title: 'Шарф', price: 1000, categoryId: null, active: true, oldPrice: null, badge: null, description: '',
+    variants: [
+      { size: '', color: 'Пыльная роза', hex: '#D9A5A0', stock: 1 },
+      { size: '', color: 'Свой', hex: 'red;background:url(x)', stock: 1 },
+      { size: 'M', color: '', hex: '#000000', stock: 1 },
+    ],
+  });
+  assert.deepEqual(p.variants.map((v) => v.hex), ['#d9a5a0', null, null]);
 });

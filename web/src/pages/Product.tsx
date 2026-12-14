@@ -175,7 +175,7 @@ function ProductView({ p: product, preview }: { p: Product; preview?: boolean })
             <div className="option-label">Цвет: <b>{color || 'выберите'}</b></div>
             <div className="swatches">
               {colors.map((c) => {
-                const hex = colorHex(c);
+                const hex = colorHex(c, p.variants.find((v) => v.color === c)?.hex);
                 const out = p.variants.filter((v) => v.color === c).every((v) => v.stock === 0);
                 return (
                   <button key={c} className={`swatch ${c === color ? 'is-active' : ''} ${out ? 'is-out' : ''}`} onClick={() => pickColor(c)} aria-label={c} title={c}>

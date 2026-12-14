@@ -8,12 +8,14 @@ import { tg } from '../tg.ts';
 import { Icon } from '../ui/Icon.tsx';
 import { Button, Empty, Field, Loading, MainButton, PageHeader, Spinner, Switch } from '../ui/kit.tsx';
 import { resizeImage } from './resize.ts';
+import { ColorPicker, type PickedColor } from './ColorPicker.tsx';
 
 interface VariantRow {
   key: string;
   id?: number;
   size: string;
   color: string;
+  hex: string | null;
   stock: string;
 }
 
@@ -46,12 +48,15 @@ export function ProductEditor({ id }: { id: number | null }) {
   const [categoryId, setCategoryId] = useState<number | null>(shop!.categories[0]?.id ?? null);
   const [badge, setBadge] = useState('');
   const [active, setActive] = useState(true);
-  const [variants, setVariants] = useState<VariantRow[]>([{ key: k(), size: '', color: '', stock: '' }]);
+  const [variants, setVariants] = useState<VariantRow[]>([{ key: k(), size: '', color: '', hex: null, stock: '' }]);
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
-  const [gen, setGen] = useState({ sizes: '', colors: '', stock: '' });
+  const [gen, setGen] = useState({ sizes: '', stock: '' });
+  const [genColors, setGenColors] = useState<PickedColor[]>([]);
+  /** Открытый выбор цвета: для генератора ('gen') или для строки варианта (её key) */
+  const [picker, setPicker] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const fill = (p: Product) => {
@@ -62,7 +67,9 @@ export function ProductEditor({ id }: { id: number | null }) {
     setCategoryId(p.categoryId);
     setBadge(p.badge ?? '');
     setActive(p.active);
-    setVariants(p.variants.map((v) => ({ key: k(), id: v.id, size: v.size, color: v.color, stock: v.stock === null ? '' : String(v.stock) })));
+    setVariants(p.variants.map((v) => ({ key: k(), id: v.id, size: v.size, color: v.color, hex: v.hex, stock: v.stock === null ? '' : String(v.stock) })));
+    // Цвета товара — сразу в генератор, чтобы добавить размер было просто
+    setGenColors([...new Map(p.variants.filter((v) => v.color).map((v) => [v.color, { name: v.color, hex: v.hex }])).values()]);
     setPhotos(p.images.map((imgId) => ({ key: k(), id: imgId })));
     setDirty(false);
   };
@@ -149,12 +156,11 @@ export function ProductEditor({ id }: { id: number | null }) {
   const generate = () => {
     const split = (s: string) => [...new Set(s.split(/[,;]+/).map((x) => x.trim()).filter(Boolean))];
     const sizes = split(gen.sizes);
-    const colors = split(gen.colors);
     const rows: VariantRow[] = [];
-    for (const color of colors.length ? colors : ['']) {
+    for (const c of genColors.length ? genColors : [{ name: '', hex: null }]) {
       for (const size of sizes.length ? sizes : ['']) {
-        const existing = variants.find((v) => v.size === size && v.color === color);
-        rows.push(existing ?? { key: k(), size, color, stock: gen.stock });
+        const existing = variants.find((v) => v.size === size && v.color === c.name);
+        rows.push(existing ? { ...existing, hex: c.hex } : { key: k(), size, color: c.name, hex: c.hex, stock: gen.stock });
       }
     }
     setVariants(rows);
@@ -185,7 +191,7 @@ export function ProductEditor({ id }: { id: number | null }) {
       categoryId,
       badge: badge.trim() || null,
       active,
-      variants: variants.map((v) => ({ id: v.id, size: v.size.trim(), color: v.color.trim(), stock: v.stock.trim() === '' ? null : Number(v.stock) })),
+      variants: variants.map((v) => ({ id: v.id, size: v.size.trim(), color: v.color.trim(), hex: v.color.trim() ? v.hex : null, stock: v.stock.trim() === '' ? null : Number(v.stock) })),
     };
     setSaving(true);
     try {
@@ -303,14 +309,27 @@ export function ProductEditor({ id }: { id: number | null }) {
             <Field label="Размеры через запятую">
               <input className="input" value={gen.sizes} onChange={(e) => setGen({ ...gen, sizes: e.target.value })} placeholder="S, M, L" />
             </Field>
-            <Field label="Цвета через запятую">
-              <input className="input" value={gen.colors} onChange={(e) => setGen({ ...gen, colors: e.target.value })} placeholder="Молочный, Графит" />
+            <Field label="Остаток каждого" hint="Пусто — под заказ">
+              <input className="input" inputMode="numeric" value={gen.stock} onChange={(e) => setGen({ ...gen, stock: e.target.value.replace(/\D/g, '') })} placeholder="∞" />
             </Field>
           </div>
           <div className="chips chips-wrap">
             {SIZE_PRESETS.map((p) => (
               <button key={p.label} className="chip chip-sm" onClick={() => setGen({ ...gen, sizes: p.sizes.join(', ') })}>{p.label}</button>
             ))}
+          </div>
+          <div className="field">
+            <span className="field-label">Цвета</span>
+            <div className="color-chips">
+              {genColors.map((c) => (
+                <span key={c.name} className="color-chip">
+                  <span className="dot" style={{ background: colorHex(c.name, c.hex) ?? 'transparent' }} />
+                  {c.name}
+                  <button type="button" onClick={() => setGenColors((cs) => cs.filter((x) => x.name !== c.name))} aria-label={`Убрать ${c.name}`}><Icon name="x" size={14} /></button>
+                </span>
+              ))}
+              <button type="button" className="color-chip color-chip-add" onClick={() => setPicker('gen')}><Icon name="plus" size={16} /> Цвет</button>
+            </div>
           </div>
           <Button variant="secondary" block onClick={generate}>Создать варианты</Button>
         </div>
@@ -323,17 +342,17 @@ export function ProductEditor({ id }: { id: number | null }) {
           {variants.map((v) => (
             <div key={v.key} className="variant-row">
               <input className="input input-sm" value={v.size} onChange={(e) => setVariant(v.key, { size: e.target.value })} placeholder="—" maxLength={20} />
-              <div className="color-input">
-                {colorHex(v.color) ? <span className="dot" style={{ background: colorHex(v.color)! }} /> : null}
-                <input className="input input-sm" value={v.color} onChange={(e) => setVariant(v.key, { color: e.target.value })} placeholder="—" maxLength={30} />
-              </div>
+              <button type="button" className="input input-sm color-cell" onClick={() => setPicker(v.key)}>
+                {v.color ? <span className="dot" style={{ background: colorHex(v.color, v.hex) ?? 'transparent' }} /> : null}
+                <span>{v.color || '—'}</span>
+              </button>
               <input className="input input-sm" inputMode="numeric" value={v.stock} onChange={(e) => setVariant(v.key, { stock: e.target.value.replace(/\D/g, '') })} placeholder="∞" />
               <button className="icon-btn icon-btn-sm" disabled={variants.length === 1} onClick={() => { setVariants((vs) => vs.filter((x) => x.key !== v.key)); touch(); }} aria-label="Удалить вариант">
                 <Icon name="x" size={18} />
               </button>
             </div>
           ))}
-          <button className="link-btn add-variant" onClick={() => { setVariants((vs) => [...vs, { key: k(), size: '', color: '', stock: '' }]); touch(); }}>
+          <button className="link-btn add-variant" onClick={() => { setVariants((vs) => [...vs, { key: k(), size: '', color: '', hex: null, stock: '' }]); touch(); }}>
             <Icon name="plus" size={16} /> Добавить вариант
           </button>
           <p className="muted small">{hasOptions ? 'Пустой остаток (∞) — товар делается под заказ, количество не ограничено.' : 'Без размеров и цветов. Пустой остаток — под заказ.'}</p>
@@ -344,6 +363,22 @@ export function ProductEditor({ id }: { id: number | null }) {
         <div className="danger-zone">
           <Button variant="ghost" className="text-danger" onClick={remove}><Icon name="trash" size={18} /> Удалить товар</Button>
         </div>
+      ) : null}
+
+      {picker ? (
+        <ColorPicker
+          allowNone={picker !== 'gen'}
+          value={picker === 'gen' ? null : (() => { const v = variants.find((x) => x.key === picker); return v?.color ? { name: v.color, hex: v.hex } : null; })()}
+          onClose={() => setPicker(null)}
+          onPick={(c) => {
+            if (picker === 'gen') {
+              if (c) setGenColors((cs) => [...cs.filter((x) => x.name.toLowerCase() !== c.name.toLowerCase()), c]);
+            } else {
+              setVariant(picker, { color: c?.name ?? '', hex: c?.hex ?? null });
+            }
+            setPicker(null);
+          }}
+        />
       ) : null}
 
       <MainButton text={id === null ? 'Добавить товар' : dirty ? 'Сохранить изменения' : 'Сохранено'} onClick={save} loading={saving} disabled={id !== null && !dirty} />

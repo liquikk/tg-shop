@@ -236,3 +236,30 @@ test('демо: чужие рассылки и статистика по чуж�
     await s.close();
   }
 });
+
+test('демо в браузере: у каждого браузера свой посетитель, чужие имя и телефон не видны', async () => {
+  const ctx = makeCtx({ demo: true });
+  resetDemo(ctx.db);
+  const { socks } = seedShop(ctx);
+  const s = await startServer(ctx);
+  const as = (role: string, token: string) => ({ headers: { Authorization: `demo ${role} ${token}` } });
+  try {
+    const order = await s.call('POST', '/api/orders', { ...as('customer', 'browseraaaaaaaa1'), body: orderBody([{ variantId: socks.variants[0].id, qty: 1 }], { phone: '+79995554433' }) });
+    assert.equal(order.status, 201);
+    // Тот же браузер в роли продавца видит свой заказ, другой браузер — нет
+    assert.ok((await s.call('GET', '/api/admin/orders', as('seller', 'browseraaaaaaaa1'))).text.includes('9995554433'));
+    assert.ok(!(await s.call('GET', '/api/admin/orders', as('seller', 'browserbbbbbbbb2'))).text.includes('9995554433'));
+    assert.equal((await s.call('GET', `/api/orders/my/${order.json.id}`, as('customer', 'browserbbbbbbbb2'))).status, 404);
+    // Подготовленные демо-заказы видны в «Моих заказах» каждому браузеру
+    const mine = (await s.call('GET', '/api/orders/my', as('customer', 'browserbbbbbbbb2'))).json;
+    assert.ok(mine.length >= 1 && mine.every((o: any) => o.userId === DEMO_CUSTOMER.id));
+    // Свой товар одного браузера не виден в кабинете другого
+    const p = await s.call('POST', '/api/admin/products', { ...as('seller', 'browseraaaaaaaa1'), body: { title: 'Мой шарф', price: 100, variants: [] } });
+    assert.equal((await s.call('GET', `/api/admin/products/${p.json.id}`, as('seller', 'browserbbbbbbbb2'))).status, 404);
+    assert.equal((await s.call('GET', `/api/admin/products/${p.json.id}`, as('seller', 'browseraaaaaaaa1'))).status, 200);
+    // Покупатель в браузере — не продавец
+    assert.equal((await s.call('GET', '/api/admin/orders', as('customer', 'browseraaaaaaaa1'))).status, 403);
+  } finally {
+    await s.close();
+  }
+});

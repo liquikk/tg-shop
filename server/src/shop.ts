@@ -133,7 +133,7 @@ function hydrate(db: DB, rows: ProductRow[]): Product[] {
   if (!rows.length) return [];
   const ids = rows.map((r) => r.id);
   const marks = ids.map(() => '?').join(',');
-  const variants = db.prepare(`SELECT id, product_id, size, color, stock FROM variants WHERE deleted = 0 AND product_id IN (${marks}) ORDER BY sort, id`)
+  const variants = db.prepare(`SELECT id, product_id, size, color, hex, stock FROM variants WHERE deleted = 0 AND product_id IN (${marks}) ORDER BY sort, id`)
     .all(...ids) as unknown as (Variant & { product_id: number })[];
   const images = db.prepare(`SELECT id, product_id FROM images WHERE product_id IN (${marks}) ORDER BY sort, id`)
     .all(...ids) as unknown as { id: number; product_id: number }[];
@@ -148,7 +148,7 @@ function hydrate(db: DB, rows: ProductRow[]): Product[] {
     active: !!r.active,
     createdAt: r.created_at,
     images: images.filter((i) => i.product_id === r.id).map((i) => i.id),
-    variants: variants.filter((v) => v.product_id === r.id).map(({ id, size, color, stock }) => ({ id, size, color, stock })),
+    variants: variants.filter((v) => v.product_id === r.id).map(({ id, size, color, hex, stock }) => ({ id, size, color, hex: hex ?? null, stock })),
   }));
 }
 
@@ -192,9 +192,11 @@ function parseProduct(db: DB, input: Partial<ProductInput>): ProductInput {
       if (!Number.isInteger(stock) || stock < 0 || stock > 100000) throw new AppError(400, 'Остаток — целое число от 0', 'variants');
     }
     const id = Number(v?.id);
-    return { id: Number.isInteger(id) && id > 0 ? id : undefined, size, color, stock };
+    // Код цвета нужен только вместе с названием: «синий» покупатель прочитает, «#3f5d8a» — нет
+    const hex = color && typeof v?.hex === 'string' && /^#[0-9a-f]{6}$/i.test(v.hex) ? v.hex.toLowerCase() : null;
+    return { id: Number.isInteger(id) && id > 0 ? id : undefined, size, color, hex, stock };
   });
-  if (!variants.length) variants.push({ id: undefined, size: '', color: '', stock: null });
+  if (!variants.length) variants.push({ id: undefined, size: '', color: '', hex: null, stock: null });
   return { title, description, price, oldPrice, categoryId, badge, active: input.active !== false, variants };
 }
 
@@ -216,10 +218,10 @@ export function saveProduct(db: DB, id: number | null, input: Partial<ProductInp
     const keep = new Set<number>();
     p.variants.forEach((v, i) => {
       if (v.id && existing.has(v.id)) {
-        db.prepare('UPDATE variants SET size = ?, color = ?, stock = ?, sort = ? WHERE id = ?').run(v.size, v.color, v.stock, i, v.id);
+        db.prepare('UPDATE variants SET size = ?, color = ?, hex = ?, stock = ?, sort = ? WHERE id = ?').run(v.size, v.color, v.hex ?? null, v.stock, i, v.id);
         keep.add(v.id);
       } else {
-        db.prepare('INSERT INTO variants (product_id, size, color, stock, sort) VALUES (?, ?, ?, ?, ?)').run(productId, v.size, v.color, v.stock, i);
+        db.prepare('INSERT INTO variants (product_id, size, color, hex, stock, sort) VALUES (?, ?, ?, ?, ?, ?)').run(productId, v.size, v.color, v.hex ?? null, v.stock, i);
       }
     });
     // Удалённые варианты помечаются, а не стираются: на них ссылаются старые заказы
