@@ -262,8 +262,8 @@ test('фото привязаны к цветам: выбрав цвет, пок
   await expect(slides).toHaveCount(2);
   await expect(slides.nth(0)).toHaveAttribute('src', sage!);
   await expect(slides.nth(1)).toHaveAttribute('src', common!);
-  // Цвета выбираются по миниатюрам фото
-  await expect(page.locator('.swatch-tile')).toHaveCount(2);
+  // Цвет выбирается кружком, а галерея меняется на фото этого цвета
+  await expect(page.locator('.swatch')).toHaveCount(2);
   // Графит: его фото и общее, фото шалфея нет
   await page.getByRole('button', { name: 'Графит' }).click();
   await expect(slides).toHaveCount(2);
